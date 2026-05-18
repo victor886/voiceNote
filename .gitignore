@@ -1,0 +1,41 @@
+# Dependencies
+node_modules/
+.venv/
+
+# Build outputs
+dist/
+release/
+out/
+build/**/dist/
+*.tsbuildinfo
+
+# Local models / generated assets (large files; run npm run download-model)
+models/**
+!models/
+!models/.gitkeep
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# OS / editor
+.DS_Store
+.AppleDouble
+.LSOverride
+.vscode/
+.idea/
+
+# Env / local config
+.env
+.env.*
+!.env.example
+
+# Coverage / temp
+coverage/
+.tmp/
+tmp/
+.cache/

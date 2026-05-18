@@ -1,0 +1,106 @@
+{
+  "name": "voicenote",
+  "version": "0.1.0",
+  "main": "./dist/main/main.js",
+  "description": "极简 macOS 本地语音 Markdown 记事本",
+  "author": "James Li",
+  "license": "MIT",
+  "scripts": {
+    "clean": "rimraf dist",
+    "dev": "npm run clean && cross-env NODE_ENV=development concurrently -k \"vite\" \"tsc -p tsconfig.electron.json --watch\"",
+    "start": "npm run clean && cross-env NODE_ENV=development vite",
+    "build": "cross-env NODE_ENV=production npm run clean && vite build && tsc -p tsconfig.electron.json",
+    "type-check": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit false --outDir /tmp/voicenote-typecheck",
+    "download-model": "bash scripts/download-sensevoice-small.sh",
+    "package-mac": "npm run build && electron-builder build --mac",
+    "test:smoke": "npm run build && node scripts/smoke-test.js",
+    "test:electron-start": "npm run build && node scripts/electron-start-test.js",
+    "start:typecheck": "npm run clean && cross-env NODE_ENV=development concurrently -k \"vite\" \"tsc -p tsconfig.electron.json --watch --preserveWatchOutput\"",
+    "start:debug": "cross-env VOICENOTE_OPEN_DEVTOOLS=1 npm run start",
+    "setup-funasr-runtime": "bash scripts/setup-funasr-onnx-runtime.sh",
+    "download-funasr-model": "bash scripts/download-funasr-onnx-model.sh",
+    "test:funasr-smoke": "npm run build && node scripts/funasr-smoke-test.js"
+  },
+  "build": {
+    "appId": "com.jamesli.voicenote",
+    "productName": "voiceNote",
+    "files": [
+      "dist/**/*",
+      "package.json",
+      "assets/**/*",
+      "scripts/**/*"
+    ],
+    "directories": {
+      "output": "release",
+      "buildResources": "assets"
+    },
+    "asar": true,
+    "asarUnpack": [
+      "**/node_modules/sherpa-onnx-node/**/*",
+      "**/node_modules/sherpa-onnx-darwin-*/*",
+      "**/node_modules/uiohook-napi/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "./scripts/",
+        "to": "scripts/",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "./models/",
+        "to": "models/",
+        "filter": [
+          "**/*",
+          "!**/*.tar*",
+          "!**/*.zip"
+        ]
+      }
+    ],
+    "mac": {
+      "category": "public.app-category.utilities",
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64"
+          ]
+        }
+      ],
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist",
+      "extendInfo": {
+        "NSMicrophoneUsageDescription": "voiceNote 需要麦克风权限来进行本地语音识别。",
+        "NSAppleEventsUsageDescription": "voiceNote 需要自动化权限将识别文本粘贴到当前光标位置。"
+      },
+      "icon": "assets/icon.icns"
+    }
+  },
+  "dependencies": {
+    "electron-log": "^5.2.4",
+    "lucide-react": "^0.460.0",
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0",
+    "sherpa-onnx-node": "^1.13.2",
+    "uiohook-napi": "^1.5.4"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.30",
+    "@types/react": "^18.2.67",
+    "@types/react-dom": "^18.2.22",
+    "@vitejs/plugin-react": "^4.2.1",
+    "autoprefixer": "^10.4.20",
+    "concurrently": "^8.2.2",
+    "cross-env": "^7.0.3",
+    "electron": "^29.1.4",
+    "electron-builder": "^26.0.12",
+    "postcss": "^8.4.49",
+    "rimraf": "^6.0.1",
+    "tailwindcss": "^3.4.15",
+    "typescript": "^5.4.2",
+    "vite": "^5.1.6",
+    "vite-plugin-electron": "^0.28.4",
+    "vite-plugin-electron-renderer": "^0.14.6"
+  }
+}
