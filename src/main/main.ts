@@ -5,12 +5,14 @@ import {
   dialog,
   ipcMain,
   nativeImage,
+  protocol,
   screen,
   shell,
   systemPreferences
 } from 'electron'
 import * as path from 'node:path'
 import * as fs from 'node:fs'
+import * as zlib from 'node:zlib'
 import { execFile, spawn } from 'node:child_process'
 import log from 'electron-log/main'
 import { AppConfig, ModelCheckResult, RecognitionEngine, VoiceRecognitionService } from './VoiceRecognitionService'
@@ -22,6 +24,16 @@ const modelRepoName = 'sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17'
 // 语音悬浮窗是非焦点/后台窗口；关闭 Chromium 后台节流，保证录音回调和计时稳定。
 app.commandLine.appendSwitch('disable-background-timer-throttling')
 app.commandLine.appendSwitch('disable-renderer-backgrounding')
+protocol.registerSchemesAsPrivileged([{
+  scheme: 'voicenote-history',
+  privileges: {
+    standard: true,
+    secure: true,
+    supportFetchAPI: true,
+    corsEnabled: true,
+    stream: true
+  }
+}])
 
 function getProjectModelPath(): string {
   const appPathModel = path.join(app.getAppPath(), 'models', 'sensevoice-small', modelRepoName)
@@ -49,23 +61,67 @@ function getProjectFunasrModelPath(): string {
   return candidates.find((candidate) => fs.existsSync(candidate)) || candidates[0]
 }
 
-function getAppIconPath(): string {
-  const candidates = [
+function getAppIconCandidates(): string[] {
+  return [
+    path.join(app.getAppPath(), 'assets', 'app-icon.png'),
     path.join(app.getAppPath(), 'assets', 'logo.png'),
+    path.join(process.resourcesPath || '', 'assets', 'app-icon.png'),
     path.join(process.resourcesPath || '', 'assets', 'logo.png'),
-    path.join(process.cwd(), 'assets', 'logo.png')
+    path.join(process.cwd(), 'assets', 'app-icon.png'),
+    path.join(process.cwd(), 'assets', 'logo.png'),
+    path.join(app.getAppPath(), 'assets', 'icon.icns'),
+    path.join(process.resourcesPath || '', 'assets', 'icon.icns'),
+    path.join(process.cwd(), 'assets', 'icon.icns')
   ]
+}
+
+function getAppIconPath(): string {
+  const candidates = getAppIconCandidates()
   return candidates.find((candidate) => fs.existsSync(candidate)) || candidates[0]
+}
+
+function applyAppIcon(): void {
+  let iconPath = ''
+  let icon = nativeImage.createEmpty()
+  for (const candidate of getAppIconCandidates()) {
+    if (!fs.existsSync(candidate)) continue
+    const loaded = nativeImage.createFromPath(candidate)
+    if (loaded.isEmpty()) {
+      log.warn('[app-icon] failed to load candidate', candidate)
+      continue
+    }
+    iconPath = candidate
+    icon = loaded
+    break
+  }
+  if (icon.isEmpty()) return
+  if (process.platform === 'darwin') {
+    // 保持应用为普通 Dock 应用，避免语音浮层创建/显示时 Dock 图标被系统隐藏。
+    app.setActivationPolicy('regular')
+    void app.dock?.show().catch((error) => log.warn('[app-icon] failed to show dock icon', error))
+    app.dock?.setIcon(icon)
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.setIcon(icon)
+  }
+  // 语音识别窗口只是无焦点透明浮层，不应拥有/覆盖窗口图标；
+  // 只给 Dock 和主笔记窗口设置 app 图标，避免按右 Option 时 Dock 图标变化。
+  log.info('[app-icon] applied', iconPath)
 }
 
 function getDefaultConfig(): AppConfig {
   const sherpaModelPath = getProjectModelPath()
   const funasrModelPath = getProjectFunasrModelPath()
+  const workspacePath = getDefaultWorkspacePath()
+  const historyPath = getDefaultHistoryPath()
   return {
     engine: 'funasr-onnx',
     modelPath: funasrModelPath,
     sherpaModelPath,
     funasrModelPath,
+    workspacePath,
+    currentNotePath: getDefaultNoteFilePath(workspacePath),
+    historyPath,
     funasrQuantize: true,
     hotwordsPath: '',
     language: 'zh',
@@ -189,10 +245,21 @@ let hookRetryTimer: NodeJS.Timeout | null = null
 let preloadTimer: NodeJS.Timeout | null = null
 let voiceWindowReady = false
 let voiceWindowReadyPromise: Promise<void> | null = null
+let voiceWindowDisplayArmed = false
+let voiceWindowShownForSession = false
 let rightOptionDown = false
 let lastRightOptionUpAt = 0
+let hotkeyStartTimer: NodeJS.Timeout | null = null
+let hotkeyStopTimer: NodeJS.Timeout | null = null
+let hotkeyReadyAt = 0
 let isQuitting = false
+let voiceHistoryAudioProtocolRegistered = false
 const gotSingleInstanceLock = app.requestSingleInstanceLock()
+const hotkeyHoldDelayMs = 220
+const hotkeyStartupGraceMs = 700
+const hotkeyRetriggerGuardMs = 220
+const hotkeyStopDebounceMs = 140
+const voiceWindowMinSamplesBeforeShow = 1600
 
 log.initialize()
 log.transports.file.level = 'info'
@@ -220,40 +287,363 @@ function getConfigFilePath(): string {
   return path.join(app.getPath('userData'), 'config.json')
 }
 
-function getNoteFilePath(): string {
-  return path.join(app.getPath('userData'), 'notes', 'voiceNote.md')
+type NoteTreeItemType = 'file' | 'directory'
+
+interface NoteTreeItem {
+  name: string
+  path: string
+  type: NoteTreeItemType
+  updatedAt?: number
+  children?: NoteTreeItem[]
+}
+
+interface NoteFilePayload {
+  content: string
+  path: string
+  updatedAt: number
+  workspacePath: string
+  tree: NoteTreeItem[]
+}
+
+interface VoiceHistoryRecord {
+  id: string
+  createdAt: string
+  language: string
+  emotion?: string
+  event?: string
+  engine: RecognitionEngine
+  text: string
+  wavPath: string
+  textPath: string
+  metaPath: string
+  sampleRate: number
+  durationMs: number
+  elapsedMs: number
+  mode: 'paste' | 'note'
+  inserted: boolean
+  notePath?: string
+  updatedAt?: string
+  audioUrl?: string
+}
+
+interface VoiceHistoryRecordPatch {
+  text?: string
+  language?: string
+  emotion?: string
+}
+
+interface VoiceHistoryExportResult {
+  ok: boolean
+  packagePath: string
+  zipPath?: string
+  count: number
+  files: string[]
+  message: string
+}
+
+interface VoiceHistoryAudioResult {
+  id: string
+  mime: string
+  dataUrl: string
+}
+
+interface NoteSearchResult {
+  path: string
+  name: string
+  directory: string
+  count: number
+  snippets: string[]
+}
+
+function getDefaultWorkspacePath(): string {
+  return path.join(app.getPath('userData'), 'notes')
+}
+
+function getDefaultHistoryPath(): string {
+  return path.join(app.getPath('userData'), 'voice-history')
+}
+
+function resolveSafePath(target: string): string {
+  return path.resolve(target).normalize()
+}
+
+function isPathInside(parent: string, target: string): boolean {
+  const root = resolveSafePath(parent)
+  const resolved = resolveSafePath(target)
+  const relative = path.relative(root, resolved)
+  return relative === '' || (!!relative && !relative.startsWith('..') && !path.isAbsolute(relative))
+}
+
+function ensureMarkdownFileName(name: string): string {
+  const cleaned = name.replace(/[\\/]/g, '').trim() || '未命名.md'
+  return cleaned.toLowerCase().endsWith('.md') ? cleaned : `${cleaned}.md`
+}
+
+function ensureDirectoryName(name: string): string {
+  return name.replace(/[\\/]/g, '').trim() || '新建文件夹'
+}
+
+function uniquePath(parentDir: string, preferredName: string): string {
+  const parsed = path.parse(preferredName)
+  let candidate = path.join(parentDir, preferredName)
+  let index = 2
+  while (fs.existsSync(candidate)) {
+    candidate = path.join(parentDir, `${parsed.name} ${index}${parsed.ext}`)
+    index += 1
+  }
+  return candidate
+}
+
+function ensureWorkspaceDir(workspacePath?: string): string {
+  const workspace = resolveSafePath(workspacePath || getDefaultWorkspacePath())
+  fs.mkdirSync(workspace, { recursive: true })
+  return workspace
+}
+
+function ensureHistoryDir(historyPath?: string): string {
+  const dir = resolveSafePath(historyPath || getDefaultHistoryPath())
+  fs.mkdirSync(dir, { recursive: true })
+  return dir
+}
+
+function getDefaultNoteFilePath(workspacePath?: string): string {
+  return path.join(ensureWorkspaceDir(workspacePath), 'voiceNote.md')
+}
+
+function getNoteFilePath(config = getConfig()): string {
+  const workspace = ensureWorkspaceDir(config.workspacePath)
+  const configuredPath = config.currentNotePath ? resolveSafePath(config.currentNotePath) : ''
+  if (configuredPath && isPathInside(workspace, configuredPath) && configuredPath.toLowerCase().endsWith('.md')) {
+    return configuredPath
+  }
+  return getDefaultNoteFilePath(workspace)
 }
 
 function getDefaultNoteContent(): string {
   const date = new Date().toLocaleDateString('zh-CN')
-  return `# ${date} 语音笔记
-
-把光标放在这里，按住右 Option 直接听写。
-
-`
+  return `# ${date} 语音笔记\n\n`
 }
 
-function loadNoteFile(): { content: string; path: string; updatedAt: number } {
-  const file = getNoteFilePath()
+function buildNoteTree(rootDir: string, depth = 0, state = { count: 0 }): NoteTreeItem[] {
+  if (depth > 6 || state.count > 600) return []
+  let entries: fs.Dirent[] = []
+  try {
+    entries = fs.readdirSync(rootDir, { withFileTypes: true })
+  } catch {
+    return []
+  }
+
+  return entries
+    .filter((entry) => {
+      if (entry.name.startsWith('.') || entry.name === 'node_modules') return false
+      return entry.isDirectory() || (entry.isFile() && entry.name.toLowerCase().endsWith('.md'))
+    })
+    .sort((a, b) => {
+      if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1
+      return a.name.localeCompare(b.name, 'zh-CN')
+    })
+    .map((entry) => {
+      state.count += 1
+      const itemPath = path.join(rootDir, entry.name)
+      if (entry.isDirectory()) {
+        return {
+          name: entry.name,
+          path: itemPath,
+          type: 'directory' as const,
+          children: buildNoteTree(itemPath, depth + 1, state)
+        }
+      }
+      const stat = fs.statSync(itemPath)
+      return {
+        name: entry.name,
+        path: itemPath,
+        type: 'file' as const,
+        updatedAt: stat.mtimeMs
+      }
+    })
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function searchNoteFiles(query: string, rootPath?: string): { query: string; rootPath: string; results: NoteSearchResult[] } {
+  const keyword = query.trim()
+  const config = getConfig()
+  const workspacePath = ensureWorkspaceDir(config.workspacePath)
+  const requestedRoot = rootPath ? resolveSafePath(rootPath) : workspacePath
+  const searchRoot = isPathInside(workspacePath, requestedRoot) && fs.existsSync(requestedRoot)
+    ? (fs.statSync(requestedRoot).isDirectory() ? requestedRoot : path.dirname(requestedRoot))
+    : workspacePath
+
+  if (!keyword) return { query: keyword, rootPath: searchRoot, results: [] }
+
+  const results: NoteSearchResult[] = []
+  const matcher = new RegExp(escapeRegExp(keyword), 'gi')
+  const maxFiles = 500
+  let visited = 0
+
+  const visit = (dir: string) => {
+    if (visited > maxFiles) return
+    let entries: fs.Dirent[] = []
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      if (visited > maxFiles) return
+      if (entry.name.startsWith('.') || entry.name === 'node_modules') continue
+      const itemPath = path.join(dir, entry.name)
+      if (entry.isDirectory()) {
+        visit(itemPath)
+        continue
+      }
+      if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.md')) continue
+      visited += 1
+      let content = ''
+      try {
+        const stat = fs.statSync(itemPath)
+        if (stat.size > 2 * 1024 * 1024) continue
+        content = fs.readFileSync(itemPath, 'utf8')
+      } catch {
+        continue
+      }
+      matcher.lastIndex = 0
+      const matches = Array.from(content.matchAll(matcher))
+      if (!matches.length) continue
+      const snippets = matches.slice(0, 3).map((match) => {
+        const index = match.index ?? 0
+        const start = Math.max(0, index - 34)
+        const end = Math.min(content.length, index + keyword.length + 58)
+        return `${start > 0 ? '…' : ''}${content.slice(start, end).replace(/\s+/g, ' ').trim()}${end < content.length ? '…' : ''}`
+      })
+      results.push({
+        path: itemPath,
+        name: entry.name,
+        directory: path.relative(workspacePath, path.dirname(itemPath)) || '/',
+        count: matches.length,
+        snippets
+      })
+    }
+  }
+
+  visit(searchRoot)
+  results.sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'zh-CN'))
+  return { query: keyword, rootPath: searchRoot, results }
+}
+
+function getNoteWorkspacePayload(config = getConfig()): { workspacePath: string; currentNotePath: string; tree: NoteTreeItem[] } {
+  const workspacePath = ensureWorkspaceDir(config.workspacePath)
+  const currentNotePath = getNoteFilePath(config)
+  return {
+    workspacePath,
+    currentNotePath,
+    tree: buildNoteTree(workspacePath)
+  }
+}
+
+function loadNoteFile(filePath?: string): NoteFilePayload {
+  const config = getConfig()
+  const workspacePath = ensureWorkspaceDir(config.workspacePath)
+  const requested = filePath ? resolveSafePath(filePath) : getNoteFilePath(config)
+  if (!isPathInside(workspacePath, requested) || !requested.toLowerCase().endsWith('.md')) {
+    throw new Error('只能打开当前工作目录内的 Markdown 文件')
+  }
+  const file = requested
   fs.mkdirSync(path.dirname(file), { recursive: true })
   if (!fs.existsSync(file)) {
     fs.writeFileSync(file, getDefaultNoteContent(), 'utf8')
   }
+  persistConfigPatch({ currentNotePath: file }, false)
   const stat = fs.statSync(file)
   return {
     content: fs.readFileSync(file, 'utf8'),
     path: file,
-    updatedAt: stat.mtimeMs
+    updatedAt: stat.mtimeMs,
+    workspacePath,
+    tree: buildNoteTree(workspacePath)
   }
 }
 
-function saveNoteFile(content: string): { ok: boolean; path: string; savedAt: number } {
-  const file = getNoteFilePath()
+function saveNoteFile(content: string, filePath?: string): { ok: boolean; path: string; savedAt: number; tree: NoteTreeItem[] } {
+  const config = getConfig()
+  const workspacePath = ensureWorkspaceDir(config.workspacePath)
+  const requested = filePath ? resolveSafePath(filePath) : getNoteFilePath(config)
+  if (!isPathInside(workspacePath, requested) || !requested.toLowerCase().endsWith('.md')) {
+    throw new Error('只能保存当前工作目录内的 Markdown 文件')
+  }
+  const file = requested
   fs.mkdirSync(path.dirname(file), { recursive: true })
   const tmp = `${file}.tmp`
   fs.writeFileSync(tmp, content, 'utf8')
   fs.renameSync(tmp, file)
-  return { ok: true, path: file, savedAt: Date.now() }
+  persistConfigPatch({ currentNotePath: file }, false)
+  return { ok: true, path: file, savedAt: Date.now(), tree: buildNoteTree(workspacePath) }
+}
+
+function createNoteFile(parentDir: string | undefined, name: string): NoteFilePayload {
+  const config = getConfig()
+  const workspacePath = ensureWorkspaceDir(config.workspacePath)
+  const parent = parentDir && isPathInside(workspacePath, parentDir) ? resolveSafePath(parentDir) : workspacePath
+  const stat = fs.existsSync(parent) ? fs.statSync(parent) : null
+  const baseDir = stat?.isDirectory() ? parent : path.dirname(parent)
+  if (!isPathInside(workspacePath, baseDir)) throw new Error('只能在当前工作目录内新建文件')
+  fs.mkdirSync(baseDir, { recursive: true })
+  const file = uniquePath(baseDir, ensureMarkdownFileName(name))
+  fs.writeFileSync(file, getDefaultNoteContent(), 'utf8')
+  persistConfigPatch({ currentNotePath: file }, false)
+  return loadNoteFile(file)
+}
+
+function createNoteDirectory(parentDir: string | undefined, name: string): { ok: boolean; path: string; tree: NoteTreeItem[] } {
+  const config = getConfig()
+  const workspacePath = ensureWorkspaceDir(config.workspacePath)
+  const parent = parentDir && isPathInside(workspacePath, parentDir) ? resolveSafePath(parentDir) : workspacePath
+  const stat = fs.existsSync(parent) ? fs.statSync(parent) : null
+  const baseDir = stat?.isDirectory() ? parent : path.dirname(parent)
+  if (!isPathInside(workspacePath, baseDir)) throw new Error('只能在当前工作目录内新建目录')
+  const dir = uniquePath(baseDir, ensureDirectoryName(name))
+  fs.mkdirSync(dir, { recursive: true })
+  return { ok: true, path: dir, tree: buildNoteTree(workspacePath) }
+}
+
+function renameNoteEntry(targetPath: string, nextName: string): { ok: boolean; path: string; tree: NoteTreeItem[]; currentNotePath: string } {
+  const config = getConfig()
+  const workspacePath = ensureWorkspaceDir(config.workspacePath)
+  const target = resolveSafePath(targetPath)
+  if (!isPathInside(workspacePath, target) || target === workspacePath || !fs.existsSync(target)) {
+    throw new Error('只能重命名当前工作目录内的文件或目录')
+  }
+  const stat = fs.statSync(target)
+  const safeName = stat.isDirectory() ? ensureDirectoryName(nextName) : ensureMarkdownFileName(nextName)
+  const nextPath = uniquePath(path.dirname(target), safeName)
+  fs.renameSync(target, nextPath)
+  const currentNotePath = resolveSafePath(config.currentNotePath || '')
+  const nextCurrent = currentNotePath === target
+    ? nextPath
+    : isPathInside(target, currentNotePath)
+      ? path.join(nextPath, path.relative(target, currentNotePath))
+      : currentNotePath
+  if (nextCurrent) persistConfigPatch({ currentNotePath: nextCurrent }, false)
+  return { ok: true, path: nextPath, currentNotePath: nextCurrent, tree: buildNoteTree(workspacePath) }
+}
+
+async function deleteNoteEntry(targetPath: string): Promise<{ ok: boolean; tree: NoteTreeItem[]; currentNotePath: string }> {
+  const config = getConfig()
+  const workspacePath = ensureWorkspaceDir(config.workspacePath)
+  const target = resolveSafePath(targetPath)
+  if (!isPathInside(workspacePath, target) || target === workspacePath || !fs.existsSync(target)) {
+    throw new Error('只能删除当前工作目录内的文件或目录')
+  }
+  await shell.trashItem(target)
+  let currentNotePath = resolveSafePath(config.currentNotePath || '')
+  if (currentNotePath === target || isPathInside(target, currentNotePath) || !fs.existsSync(currentNotePath)) {
+    currentNotePath = getDefaultNoteFilePath(workspacePath)
+    if (!fs.existsSync(currentNotePath)) fs.writeFileSync(currentNotePath, getDefaultNoteContent(), 'utf8')
+    persistConfigPatch({ currentNotePath }, false)
+  }
+  return { ok: true, currentNotePath, tree: buildNoteTree(workspacePath) }
 }
 
 function readConfigPatch(): Partial<AppConfig> {
@@ -275,6 +665,9 @@ function getConfig(): AppConfig {
   config.engine = config.engine || defaults.engine
   config.sherpaModelPath = config.sherpaModelPath || defaults.sherpaModelPath
   config.funasrModelPath = config.funasrModelPath || defaults.funasrModelPath
+  config.workspacePath = config.workspacePath || defaults.workspacePath
+  config.currentNotePath = config.currentNotePath || defaults.currentNotePath
+  config.historyPath = config.historyPath || defaults.historyPath
   if (config.engine === 'funasr-onnx') config.funasrQuantize = true
 
   if (config.engine === 'funasr-onnx') {
@@ -293,6 +686,21 @@ function getConfig(): AppConfig {
   return config
 }
 
+function persistConfig(next: AppConfig, reloadRecognizer = true): AppConfig {
+  const file = getConfigFilePath()
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, JSON.stringify(next, null, 2), 'utf8')
+  if (reloadRecognizer) {
+    asr.unload()
+    scheduleRecognizerPreload('config-save', 500)
+  }
+  return next
+}
+
+function persistConfigPatch(patch: Partial<AppConfig>, reloadRecognizer = true): AppConfig {
+  return persistConfig({ ...getConfig(), ...patch }, reloadRecognizer)
+}
+
 function saveConfig(patch: Partial<AppConfig>): AppConfig {
   const next = { ...getConfig(), ...patch }
   if (patch.engine && !patch.modelPath) {
@@ -303,12 +711,7 @@ function saveConfig(patch: Partial<AppConfig>): AppConfig {
     else next.sherpaModelPath = patch.modelPath
   }
   if (next.engine === 'funasr-onnx') next.funasrQuantize = true
-  const file = getConfigFilePath()
-  fs.mkdirSync(path.dirname(file), { recursive: true })
-  fs.writeFileSync(file, JSON.stringify(next, null, 2), 'utf8')
-  asr.unload()
-  scheduleRecognizerPreload('config-save', 500)
-  return next
+  return persistConfig(next, true)
 }
 
 function rendererUrl(hash = ''): string {
@@ -347,32 +750,77 @@ function createMainWindow(): void {
       backgroundThrottling: false
     }
   })
+  applyAppIcon()
 
   loadRenderer(mainWindow)
   if (process.env.VOICENOTE_E2E === '1') {
     mainWindow.webContents.once('did-finish-load', () => {
       setTimeout(async () => {
         try {
-          const info = await mainWindow?.webContents.executeJavaScript(`({
-            text: document.body.innerText,
-            innerHeight: window.innerHeight,
-            bodyScrollHeight: document.body.scrollHeight,
-            docScrollHeight: document.documentElement.scrollHeight,
-            bodyOverflow: getComputedStyle(document.body).overflow,
-            rootOverflow: getComputedStyle(document.documentElement).overflow
-          })`)
-          log.info('[e2e] main-window-text', String(info?.text || '').slice(0, 800).replace(/\s+/g, ' '))
-          log.info('[e2e] main-window-layout', JSON.stringify({
-            innerHeight: info?.innerHeight,
-            bodyScrollHeight: info?.bodyScrollHeight,
-            docScrollHeight: info?.docScrollHeight,
-            bodyOverflow: info?.bodyOverflow,
-            rootOverflow: info?.rootOverflow
-          }))
+          const inspectRoute = async (label: string, hash?: string) => {
+            if (!mainWindow || mainWindow.isDestroyed()) return
+            if (hash) {
+              await mainWindow.webContents.executeJavaScript(`window.location.hash = ${JSON.stringify(hash)}`)
+              await delay(650)
+            }
+            const info = await mainWindow.webContents.executeJavaScript(`(() => {
+              const isVisible = (node) => {
+                const rect = node.getBoundingClientRect()
+                const style = getComputedStyle(node)
+                return rect.width > 1 && rect.height > 1 && style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity || '1') > 0.01
+              }
+              const controls = Array.from(document.querySelectorAll('button, input, select, textarea, a[href]')).filter(isVisible)
+              const overlaps = []
+              for (let i = 0; i < controls.length; i += 1) {
+                const a = controls[i]
+                const ar = a.getBoundingClientRect()
+                for (let j = i + 1; j < controls.length; j += 1) {
+                  const b = controls[j]
+                  if (a.contains(b) || b.contains(a)) continue
+                  const br = b.getBoundingClientRect()
+                  const x = Math.max(0, Math.min(ar.right, br.right) - Math.max(ar.left, br.left))
+                  const y = Math.max(0, Math.min(ar.bottom, br.bottom) - Math.max(ar.top, br.top))
+                  if (x > 2 && y > 2) {
+                    overlaps.push({
+                      a: (a.innerText || a.getAttribute('title') || a.getAttribute('placeholder') || a.tagName).trim().slice(0, 40),
+                      b: (b.innerText || b.getAttribute('title') || b.getAttribute('placeholder') || b.tagName).trim().slice(0, 40),
+                      area: Math.round(x * y)
+                    })
+                  }
+                }
+              }
+              return {
+                route: window.location.hash || '#/',
+                text: document.body.innerText,
+                innerHeight: window.innerHeight,
+                bodyScrollHeight: document.body.scrollHeight,
+                docScrollHeight: document.documentElement.scrollHeight,
+                bodyOverflow: getComputedStyle(document.body).overflow,
+                rootOverflow: getComputedStyle(document.documentElement).overflow,
+                overlapCount: overlaps.length,
+                overlaps: overlaps.slice(0, 8)
+              }
+            })()`)
+            log.info(`[e2e] ${label}-text`, String(info?.text || '').slice(0, 800).replace(/\s+/g, ' '))
+            log.info(`[e2e] ${label}-layout`, JSON.stringify({
+              route: info?.route,
+              innerHeight: info?.innerHeight,
+              bodyScrollHeight: info?.bodyScrollHeight,
+              docScrollHeight: info?.docScrollHeight,
+              bodyOverflow: info?.bodyOverflow,
+              rootOverflow: info?.rootOverflow,
+              overlapCount: info?.overlapCount,
+              overlaps: info?.overlaps
+            }))
+          }
+          await inspectRoute('main-window')
+          await inspectRoute('settings-window', '#/settings')
+          await inspectRoute('history-window', '#/history')
+          await inspectRoute('main-window-return', '#/')
         } catch (error) {
           log.error('[e2e] failed to inspect main window', error)
         }
-      }, 1500)
+      }, 1200)
     })
   }
   if (isDev && process.env.VOICENOTE_OPEN_DEVTOOLS === '1') {
@@ -397,27 +845,44 @@ function positionVoiceWindow(): void {
   if (!voiceWindow) return
   const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()) || screen.getPrimaryDisplay()
   const { x, y, width, height } = display.workArea
-  const winWidth = Math.min(680, Math.max(420, Math.floor(width * 0.36)))
-  const winHeight = 96
+  const winWidth = Math.min(520, Math.max(360, Math.floor(width * 0.28)))
+  const winHeight = 88
   voiceWindow.setBounds({
     width: winWidth,
     height: winHeight,
     x: Math.floor(x + (width - winWidth) / 2),
-    y: Math.floor(y + height - winHeight - 8)
+    y: Math.floor(y + height - winHeight - 10)
+  })
+}
+
+function parkVoiceWindowOffscreen(): void {
+  if (!voiceWindow || voiceWindow.isDestroyed()) return
+  voiceWindow.setBounds({
+    width: 1,
+    height: 1,
+    x: -10000,
+    y: -10000
   })
 }
 
 function createVoiceWindow(): void {
+  voiceWindowDisplayArmed = false
+  voiceWindowShownForSession = false
   voiceWindowReady = false
   voiceWindowReadyPromise = null
   voiceWindow = new BrowserWindow({
-    width: 640,
-    height: 96,
+    width: 1,
+    height: 1,
+    x: -10000,
+    y: -10000,
     frame: false,
     transparent: true,
+    opacity: 0,
     hasShadow: false,
     alwaysOnTop: true,
     skipTaskbar: true,
+    hiddenInMissionControl: true,
+    title: '',
     resizable: false,
     movable: false,
     focusable: false,
@@ -430,10 +895,14 @@ function createVoiceWindow(): void {
       backgroundThrottling: false
     }
   })
+  // 创建语音浮层后也重新确认 Dock 图标；浮层本身不设置 icon。
+  applyAppIcon()
   voiceWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
   voiceWindow.setAlwaysOnTop(true, 'floating')
   voiceWindow.setFocusable(false)
   voiceWindow.setIgnoreMouseEvents(true)
+  voiceWindow.setOpacity(0)
+  parkVoiceWindowOffscreen()
   voiceWindow.on('focus', () => {
     // 理论上 focusable=false + showInactive() 已经不会抢焦点；
     // 这里再兜底一次，避免语音窗影响用户原 App 的光标。
@@ -441,7 +910,6 @@ function createVoiceWindow(): void {
     voiceWindow?.blur()
     voiceWindow?.setFocusable(false)
   })
-  positionVoiceWindow()
   voiceWindowReadyPromise = new Promise((resolve) => {
     const finish = () => {
       voiceWindowReady = true
@@ -457,6 +925,8 @@ function createVoiceWindow(): void {
 
   voiceWindow.on('closed', () => {
     voiceWindow = null
+    voiceWindowDisplayArmed = false
+    voiceWindowShownForSession = false
     voiceWindowReady = false
     voiceWindowReadyPromise = null
   })
@@ -468,6 +938,19 @@ async function ensureVoiceWindowReady(): Promise<void> {
   if (voiceWindowReadyPromise) {
     await Promise.race([voiceWindowReadyPromise, delay(1800)])
   }
+}
+
+function disarmVoiceWindow(): void {
+  voiceWindowDisplayArmed = false
+  voiceWindowShownForSession = false
+  if (voiceWindow && !voiceWindow.isDestroyed()) {
+    try { voiceWindow.setOpacity(0) } catch { /* noop */ }
+    try { parkVoiceWindowOffscreen() } catch { /* noop */ }
+  }
+}
+
+function armVoiceWindow(): void {
+  voiceWindowDisplayArmed = true
 }
 
 function sendVoice(channel: string, payload?: unknown): void {
@@ -487,6 +970,10 @@ function sendNoteStatus(message: string, tone: 'info' | 'success' | 'error' = 'i
 }
 
 function showVoiceWindow(): void {
+  if (!voiceWindowDisplayArmed) {
+    log.info('[voice-window] show blocked: not armed', { seq: voiceSessionSeq, isRecording, audioSampleCount })
+    return
+  }
   if (!voiceWindow || voiceWindow.isDestroyed()) createVoiceWindow()
   positionVoiceWindow()
   if (!voiceWindow || voiceWindow.isDestroyed()) return
@@ -495,11 +982,29 @@ function showVoiceWindow(): void {
   voiceWindow.setAlwaysOnTop(true, 'floating')
   voiceWindow.setFocusable(false)
   voiceWindow.setIgnoreMouseEvents(true)
+  voiceWindow.setOpacity(1)
   voiceWindow.showInactive()
   voiceWindow.blur()
+  // 某些 macOS/Electron 组合在显示无焦点透明浮层时会短暂重算 Dock 图标；
+  // 显示后立即恢复 app Dock 图标，确保按右 Option 时 Dock 图标不消失/不变空。
+  applyAppIcon()
+  setTimeout(applyAppIcon, 80)
+  log.info('[voice-window] shown', { seq: voiceSessionSeq, audioSampleCount, bounds: voiceWindow.getBounds() })
+}
+
+function showVoiceWindowAfterAudioStarted(): void {
+  if (voiceWindowShownForSession) return
+  if (!isRecording || audioSampleCount < voiceWindowMinSamplesBeforeShow) return
+  voiceWindowShownForSession = true
+  armVoiceWindow()
+  log.info('[voice-window] arm after audio', { seq: voiceSessionSeq, audioSampleCount })
+  showVoiceWindow()
+  sendVoice('voice:status', { message: '正在听写…', tone: 'success' })
 }
 
 function hideVoiceWindow(): void {
+  log.info('[voice-window] hide', { seq: voiceSessionSeq, isRecording, isAwaitingAudioFinish, audioSampleCount })
+  disarmVoiceWindow()
   if (voiceWindow && !voiceWindow.isDestroyed()) voiceWindow.hide()
 }
 
@@ -577,6 +1082,8 @@ async function startVoiceSession(mode: 'paste' | 'note' = 'paste'): Promise<void
   voiceSessionMode = mode
   isRecording = true
   isAwaitingAudioFinish = false
+  disarmVoiceWindow()
+  voiceWindowShownForSession = false
   sessionStartedAt = Date.now()
   resetAudioBuffer()
   lastPartialAt = 0
@@ -591,16 +1098,47 @@ async function startVoiceSession(mode: 'paste' | 'note' = 'paste'): Promise<void
     isStartingVoiceSession = false
     return
   }
-  showVoiceWindow()
   sendVoice('voice:begin', { startedAt: sessionStartedAt })
   isStartingVoiceSession = false
-  log.info('[voice] session started')
+  log.info('[voice] session started', { seq: voiceSessionSeq, mode })
 
   ensureRecognizerLoaded().catch((error) => {
     const message = error instanceof Error ? error.message : String(error)
     log.error('[asr] load failed', message)
     sendVoice('voice:status', { message, tone: 'error' })
   })
+}
+
+function clearPendingHotkeyStart(): void {
+  if (!hotkeyStartTimer) return
+  clearTimeout(hotkeyStartTimer)
+  hotkeyStartTimer = null
+}
+
+function clearPendingHotkeyStop(): void {
+  if (!hotkeyStopTimer) return
+  clearTimeout(hotkeyStopTimer)
+  hotkeyStopTimer = null
+}
+
+function scheduleHotkeyStart(): void {
+  clearPendingHotkeyStart()
+  const mode = getHotkeySessionMode()
+  hotkeyStartTimer = setTimeout(() => {
+    hotkeyStartTimer = null
+    if (!rightOptionDown || isRecording || isAwaitingAudioFinish || isStartingVoiceSession) return
+    startVoiceSession(mode).catch((err) => log.error(err))
+  }, hotkeyHoldDelayMs)
+}
+
+function scheduleHotkeyStop(): void {
+  clearPendingHotkeyStart()
+  clearPendingHotkeyStop()
+  hotkeyStopTimer = setTimeout(() => {
+    hotkeyStopTimer = null
+    if (rightOptionDown) return
+    stopVoiceSession().catch((err) => log.error(err))
+  }, hotkeyStopDebounceMs)
 }
 
 function getHotkeySessionMode(): 'paste' | 'note' {
@@ -613,6 +1151,7 @@ function getHotkeySessionMode(): 'paste' | 'note' {
 }
 
 async function stopVoiceSession(): Promise<void> {
+  clearPendingHotkeyStart()
   if (!isRecording) return
   if (isStartingVoiceSession) {
     isRecording = false
@@ -621,12 +1160,13 @@ async function stopVoiceSession(): Promise<void> {
     voiceSessionSeq += 1
     resetAudioBuffer()
     foregroundAppAtSessionStart = null
+    hideVoiceWindow()
     return
   }
   isRecording = false
   isAwaitingAudioFinish = true
   sendVoice('voice:end-request')
-  sendVoice('voice:status', { message: '正在完成识别…', tone: 'info' })
+  sendVoice('voice:status', { message: '正在识别…', tone: 'info' })
   if (voiceSessionMode === 'note') sendNoteStatus('正在完成识别…', 'info')
   log.info('[voice] stop requested')
 }
@@ -641,7 +1181,7 @@ async function cancelVoiceSession(): Promise<boolean> {
   if (voiceSessionMode === 'note') sendNoteStatus('已取消听写', 'info')
   voiceSessionMode = 'paste'
   sendVoice('voice:cancelled')
-  setTimeout(hideVoiceWindow, 180)
+  setTimeout(hideVoiceWindow, 80)
   return true
 }
 
@@ -711,6 +1251,33 @@ function readWavPcm16(file: string): { samples: Int16Array; sampleRate: number }
   return { samples: mono, sampleRate }
 }
 
+function writePcm16Wav(file: string, samples: Int16Array, sampleRate = 16000): void {
+  const dataSize = samples.length * 2
+  const buffer = Buffer.alloc(44 + dataSize)
+  const channels = 1
+  const bitsPerSample = 16
+  const blockAlign = channels * bitsPerSample / 8
+  const byteRate = sampleRate * blockAlign
+  buffer.write('RIFF', 0)
+  buffer.writeUInt32LE(36 + dataSize, 4)
+  buffer.write('WAVE', 8)
+  buffer.write('fmt ', 12)
+  buffer.writeUInt32LE(16, 16)
+  buffer.writeUInt16LE(1, 20)
+  buffer.writeUInt16LE(channels, 22)
+  buffer.writeUInt32LE(sampleRate, 24)
+  buffer.writeUInt32LE(byteRate, 28)
+  buffer.writeUInt16LE(blockAlign, 32)
+  buffer.writeUInt16LE(bitsPerSample, 34)
+  buffer.write('data', 36)
+  buffer.writeUInt32LE(dataSize, 40)
+  for (let i = 0; i < samples.length; i += 1) {
+    buffer.writeInt16LE(samples[i], 44 + i * 2)
+  }
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, buffer)
+}
+
 function samplesToPcm16FromChunks(applyGain = false): Int16Array {
   const out = new Int16Array(audioSampleCount)
   let offset = 0
@@ -738,10 +1305,800 @@ function samplesToPcm16FromChunks(applyGain = false): Int16Array {
   return out
 }
 
+function trimSilencePcm16(samples: Int16Array, sampleRate = 16000): Int16Array {
+  if (samples.length < sampleRate * 0.45) return samples
+
+  const frameSize = Math.max(160, Math.round(sampleRate * 0.02))
+  const padding = Math.round(sampleRate * 0.18)
+  let peak = 0
+  for (let i = 0; i < samples.length; i += 1) {
+    const abs = Math.abs(samples[i])
+    if (abs > peak) peak = abs
+  }
+  if (peak < 160) return samples
+
+  const avgThreshold = Math.max(120, Math.min(900, Math.round(peak * 0.026)))
+  const peakThreshold = Math.max(420, Math.min(2600, Math.round(peak * 0.075)))
+  let firstFrame = -1
+  let lastFrame = -1
+
+  for (let start = 0, frameIndex = 0; start < samples.length; start += frameSize, frameIndex += 1) {
+    const end = Math.min(samples.length, start + frameSize)
+    let sumAbs = 0
+    let framePeak = 0
+    for (let i = start; i < end; i += 1) {
+      const abs = Math.abs(samples[i])
+      sumAbs += abs
+      if (abs > framePeak) framePeak = abs
+    }
+    const avgAbs = sumAbs / Math.max(1, end - start)
+    const voiced = avgAbs >= avgThreshold || framePeak >= peakThreshold
+    if (!voiced) continue
+    if (firstFrame < 0) firstFrame = frameIndex
+    lastFrame = frameIndex
+  }
+
+  if (firstFrame < 0 || lastFrame < 0) return samples
+  const start = Math.max(0, firstFrame * frameSize - padding)
+  const end = Math.min(samples.length, (lastFrame + 1) * frameSize + padding)
+  if (end <= start) return samples
+
+  const removed = samples.length - (end - start)
+  if (removed < sampleRate * 0.12) return samples
+
+  log.info('[audio] silence trimmed', {
+    beforeMs: Math.round(samples.length / sampleRate * 1000),
+    afterMs: Math.round((end - start) / sampleRate * 1000),
+    removedMs: Math.round(removed / sampleRate * 1000),
+    peak,
+    avgThreshold,
+    peakThreshold
+  })
+  return samples.slice(start, end)
+}
+
 function pcm16ToFloat32(samples: Int16Array): Float32Array {
   const out = new Float32Array(samples.length)
   for (let i = 0; i < samples.length; i += 1) out[i] = samples[i] / (samples[i] < 0 ? 32768 : 32767)
   return out
+}
+
+function pad2(value: number): string {
+  return String(value).padStart(2, '0')
+}
+
+function localDateParts(date = new Date()): { day: string; stamp: string } {
+  const day = `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`
+  const stamp = `${day}-${pad2(date.getHours())}${pad2(date.getMinutes())}${pad2(date.getSeconds())}`
+  return { day, stamp }
+}
+
+function sanitizeFilePart(value: string): string {
+  return value.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80) || 'voice'
+}
+
+function sanitizeRecognitionText(value: string): string {
+  const text = (value || '').replace(/\s+/g, ' ').trim()
+  if (!text) return ''
+  // 静音/底噪时 SenseVoice/FunASR 偶尔会只吐一个标点，例如 “。”、“.”、“，”
+  // 这种不能当成有效识别结果，否则会插入笔记、保存历史。
+  return /[\p{L}\p{N}]/u.test(text) ? text : ''
+}
+
+const trainingLanguages = ['zh', 'en', 'yue', 'ja', 'ko'] as const
+const trainingEmotions = ['HAPPY', 'SAD', 'ANGRY', 'NEUTRAL', 'FEARFUL', 'DISGUSTED', 'SURPRISED'] as const
+type TrainingLanguage = typeof trainingLanguages[number]
+type TrainingEmotion = typeof trainingEmotions[number]
+
+function normalizeTrainingLanguage(value: unknown): TrainingLanguage {
+  return trainingLanguages.includes(value as TrainingLanguage) ? value as TrainingLanguage : 'zh'
+}
+
+function normalizeTrainingEmotion(value: unknown): TrainingEmotion {
+  return trainingEmotions.includes(value as TrainingEmotion) ? value as TrainingEmotion : 'NEUTRAL'
+}
+
+function normalizeTrainingEvent(value: unknown): string {
+  const event = typeof value === 'string' ? value.trim().replace(/^<\||\|>$/g, '') : ''
+  const allowed = ['Speech', 'BGM', 'Applause', 'Laughter', 'Cry', 'Sneeze', 'Breath', 'Cough']
+  return allowed.includes(event) ? event : 'Speech'
+}
+
+function trainingTag(value: string): string {
+  const bare = value.trim().replace(/^<\||\|>$/g, '')
+  return `<|${bare}|>`
+}
+
+function getVoiceHistoryAudioUrl(recordId: string): string {
+  return `voicenote-history://audio/${encodeURIComponent(recordId)}`
+}
+
+function normalizeVoiceHistoryRecord(raw: VoiceHistoryRecord, metaPath?: string): VoiceHistoryRecord {
+  const historyPath = ensureHistoryDir(getConfig().historyPath)
+  const wavPath = typeof raw.wavPath === 'string' ? resolveSafePath(raw.wavPath) : ''
+  const audioUrl = wavPath && isPathInside(historyPath, wavPath) && fs.existsSync(wavPath)
+    ? getVoiceHistoryAudioUrl(raw.id)
+    : undefined
+  return {
+    ...raw,
+    language: normalizeTrainingLanguage(raw.language),
+    emotion: normalizeTrainingEmotion(raw.emotion),
+    event: normalizeTrainingEvent(raw.event),
+    metaPath: raw.metaPath || metaPath || '',
+    audioUrl
+  }
+}
+
+function registerVoiceHistoryAudioProtocol(): void {
+  if (voiceHistoryAudioProtocolRegistered) return
+  voiceHistoryAudioProtocolRegistered = true
+  protocol.registerFileProtocol('voicenote-history', (request, callback) => {
+    try {
+      const url = new URL(request.url)
+      const id = decodeURIComponent(url.pathname.replace(/^\/+/, ''))
+      const record = findVoiceHistoryRecord(id)
+      const wavPath = safeHistoryRecordPath(record.wavPath, '音频文件')
+      if (!fs.existsSync(wavPath)) {
+        callback({ error: -6 })
+        return
+      }
+      callback({ path: wavPath })
+    } catch (error) {
+      log.warn('[history] failed to serve audio protocol', { url: request.url, error })
+      callback({ error: -6 })
+    }
+  })
+}
+
+function saveVoiceHistoryRecord(params: {
+  samples: Int16Array
+  text: string
+  elapsedMs: number
+  mode: 'paste' | 'note'
+  inserted: boolean
+}): VoiceHistoryRecord | null {
+  const text = params.text.trim()
+  if (!text || params.samples.length <= 0) return null
+  try {
+    const config = getConfig()
+    const root = ensureHistoryDir(config.historyPath)
+    const now = new Date()
+    const { day, stamp } = localDateParts(now)
+    const id = `${stamp}-${sanitizeFilePart(config.language)}-${Math.random().toString(36).slice(2, 8)}`
+    const dir = path.join(root, day)
+    const wavPath = path.join(dir, `${id}.wav`)
+    const textPath = path.join(dir, `${id}.txt`)
+    const metaPath = path.join(dir, `${id}.json`)
+    writePcm16Wav(wavPath, params.samples, 16000)
+    fs.writeFileSync(textPath, `${text}\n`, 'utf8')
+    const record: VoiceHistoryRecord = {
+      id,
+      createdAt: now.toISOString(),
+      language: normalizeTrainingLanguage(config.language),
+      emotion: 'NEUTRAL',
+      event: 'Speech',
+      engine: config.engine,
+      text,
+      wavPath,
+      textPath,
+      metaPath,
+      sampleRate: 16000,
+      durationMs: Math.round(params.samples.length / 16),
+      elapsedMs: params.elapsedMs,
+      mode: params.mode,
+      inserted: params.inserted,
+      notePath: config.currentNotePath
+    }
+    fs.writeFileSync(metaPath, JSON.stringify(record, null, 2), 'utf8')
+    log.info('[history] saved voice record', { id, language: record.language, durationMs: record.durationMs })
+    return record
+  } catch (error) {
+    log.warn('[history] failed to save voice record', error)
+    return null
+  }
+}
+
+function listVoiceHistory(limit = 300): { historyPath: string; records: VoiceHistoryRecord[] } {
+  const historyPath = ensureHistoryDir(getConfig().historyPath)
+  const records: VoiceHistoryRecord[] = []
+  const visit = (dir: string, depth = 0) => {
+    if (depth > 3 || records.length > limit * 2) return
+    let entries: fs.Dirent[] = []
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      const item = path.join(dir, entry.name)
+      if (entry.isDirectory()) {
+        visit(item, depth + 1)
+      } else if (entry.isFile() && entry.name.endsWith('.json')) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(item, 'utf8')) as VoiceHistoryRecord
+          if (parsed?.text && parsed?.wavPath) records.push(normalizeVoiceHistoryRecord(parsed, item))
+        } catch {
+          // ignore broken metadata
+        }
+      }
+    }
+  }
+  visit(historyPath)
+  records.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+  return { historyPath, records: records.slice(0, limit) }
+}
+
+function findVoiceHistoryRecord(id: string): VoiceHistoryRecord {
+  const trimmedId = id.trim()
+  if (!trimmedId) throw new Error('历史记录 ID 不能为空')
+  const record = listVoiceHistory(1000).records.find((item) => item.id === trimmedId)
+  if (!record) throw new Error('未找到这条历史记录，可能已被移动或删除')
+  return record
+}
+
+function safeHistoryRecordPath(filePath: string, label: string): string {
+  const historyPath = ensureHistoryDir(getConfig().historyPath)
+  const target = resolveSafePath(filePath)
+  if (!isPathInside(historyPath, target)) {
+    throw new Error(`${label} 不在当前语音历史目录内，已拒绝操作`)
+  }
+  return target
+}
+
+function oneLineTrainingText(value: string): string {
+  return value.replace(/\s+/g, ' ').trim()
+}
+
+function containsTrainingPunctuation(value: string): boolean {
+  return /[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~，。、；：？！“”‘’（）【】《》〈〉「」『』〔〕［］｛｝～·…—–]/u.test(value)
+}
+
+function getTrainingTargetLen(value: string): number {
+  const text = oneLineTrainingText(value)
+  if (!text) return 0
+  return text.includes(' ') ? text.split(/\s+/).filter(Boolean).length : Array.from(text).length
+}
+
+function getTrainingSourceLen(record: VoiceHistoryRecord): number {
+  const durationMs = Number(record.durationMs) || 0
+  return Math.max(1, Math.round(durationMs / 10))
+}
+
+function updateVoiceHistoryRecord(id: string, patch: VoiceHistoryRecordPatch): { historyPath: string; records: VoiceHistoryRecord[] } {
+  const record = findVoiceHistoryRecord(id)
+  const metaPath = safeHistoryRecordPath(record.metaPath, '元数据文件')
+  const textPath = record.textPath
+    ? safeHistoryRecordPath(record.textPath, '文本文件')
+    : path.join(path.dirname(metaPath), `${sanitizeFilePart(record.id)}.txt`)
+
+  const text = typeof patch.text === 'string' ? patch.text.trim() : record.text
+  if (!text) throw new Error('标注文本不能为空')
+
+  const next = normalizeVoiceHistoryRecord({
+    ...record,
+    text,
+    language: normalizeTrainingLanguage(patch.language ?? record.language),
+    emotion: normalizeTrainingEmotion(patch.emotion ?? record.emotion),
+    event: normalizeTrainingEvent(record.event),
+    textPath,
+    metaPath,
+    updatedAt: new Date().toISOString()
+  })
+
+  fs.writeFileSync(textPath, `${text}\n`, 'utf8')
+  fs.writeFileSync(metaPath, JSON.stringify(next, null, 2), 'utf8')
+  log.info('[history] updated voice record', { id: record.id, language: next.language, emotion: next.emotion })
+  return listVoiceHistory()
+}
+
+function getVoiceHistoryAudio(id: string): VoiceHistoryAudioResult {
+  const record = findVoiceHistoryRecord(id)
+  const wavPath = safeHistoryRecordPath(record.wavPath, '音频文件')
+  if (!fs.existsSync(wavPath)) throw new Error(`找不到音频文件：${wavPath}`)
+  const stat = fs.statSync(wavPath)
+  if (stat.size > 80 * 1024 * 1024) throw new Error('音频文件过大，无法在历史页直接播放')
+  const data = fs.readFileSync(wavPath).toString('base64')
+  return {
+    id: record.id,
+    mime: 'audio/wav',
+    dataUrl: `data:audio/wav;base64,${data}`
+  }
+}
+
+async function trashOrRemove(target: string): Promise<void> {
+  if (!fs.existsSync(target)) return
+  try {
+    await shell.trashItem(target)
+  } catch (error) {
+    log.warn('[history] trash failed, removing directly', { target, error })
+    fs.rmSync(target, { recursive: true, force: true })
+  }
+}
+
+async function deleteVoiceHistoryRecord(id: string): Promise<{ historyPath: string; records: VoiceHistoryRecord[] }> {
+  const record = findVoiceHistoryRecord(id)
+  const candidatePaths = [record.wavPath, record.textPath, record.metaPath]
+    .filter((item): item is string => typeof item === 'string' && item.length > 0)
+    .map((item) => safeHistoryRecordPath(item, '历史记录文件'))
+  const uniquePaths = Array.from(new Set(candidatePaths))
+  for (const target of uniquePaths) {
+    await trashOrRemove(target)
+  }
+
+  const parentDirs = Array.from(new Set(uniquePaths.map((item) => path.dirname(item))))
+  const historyPath = ensureHistoryDir(getConfig().historyPath)
+  for (const dir of parentDirs) {
+    try {
+      if (dir !== historyPath && isPathInside(historyPath, dir) && fs.existsSync(dir) && fs.readdirSync(dir).length === 0) {
+        fs.rmdirSync(dir)
+      }
+    } catch {
+      // empty-folder cleanup is best-effort
+    }
+  }
+
+  log.info('[history] deleted voice record', { id: record.id })
+  return listVoiceHistory()
+}
+
+function uniqueTrainingKey(baseValue: string, used: Set<string>): string {
+  const base = sanitizeFilePart(baseValue).replace(/\.[^.]+$/, '') || 'voice'
+  let key = base
+  let index = 2
+  while (used.has(key)) {
+    key = `${base}-${index}`
+    index += 1
+  }
+  used.add(key)
+  return key
+}
+
+function ensureZipPath(filePath: string): string {
+  const resolved = resolveSafePath(filePath)
+  return resolved.toLowerCase().endsWith('.zip') ? resolved : `${resolved}.zip`
+}
+
+const zipCrcTable = (() => {
+  const table = new Uint32Array(256)
+  for (let i = 0; i < 256; i += 1) {
+    let value = i
+    for (let bit = 0; bit < 8; bit += 1) {
+      value = (value & 1) ? (0xedb88320 ^ (value >>> 1)) : (value >>> 1)
+    }
+    table[i] = value >>> 0
+  }
+  return table
+})()
+
+function crc32(buffer: Buffer): number {
+  let crc = 0xffffffff
+  for (const byte of buffer) {
+    crc = zipCrcTable[(crc ^ byte) & 0xff] ^ (crc >>> 8)
+  }
+  return (crc ^ 0xffffffff) >>> 0
+}
+
+function getZipDateTime(date = new Date()): { time: number; date: number } {
+  const year = Math.max(1980, Math.min(2107, date.getFullYear()))
+  const month = date.getMonth() + 1
+  const day = date.getDate()
+  const hours = date.getHours()
+  const minutes = date.getMinutes()
+  const seconds = Math.floor(date.getSeconds() / 2)
+  return {
+    time: ((hours & 0x1f) << 11) | ((minutes & 0x3f) << 5) | (seconds & 0x1f),
+    date: (((year - 1980) & 0x7f) << 9) | ((month & 0x0f) << 5) | (day & 0x1f)
+  }
+}
+
+function collectZipFiles(rootDir: string): Array<{ absolutePath: string; relativePath: string; stat: fs.Stats }> {
+  const root = resolveSafePath(rootDir)
+  const rootName = path.basename(root)
+  const files: Array<{ absolutePath: string; relativePath: string; stat: fs.Stats }> = []
+  const visit = (dir: string) => {
+    const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
+    for (const entry of entries) {
+      const absolutePath = path.join(dir, entry.name)
+      if (entry.isDirectory()) {
+        visit(absolutePath)
+      } else if (entry.isFile()) {
+        const relativeInsideRoot = path.relative(root, absolutePath).split(path.sep).join(path.posix.sep)
+        files.push({
+          absolutePath,
+          relativePath: path.posix.join(rootName, relativeInsideRoot),
+          stat: fs.statSync(absolutePath)
+        })
+      }
+    }
+  }
+  visit(root)
+  return files
+}
+
+function writeBufferToFd(fd: number, buffer: Buffer, offset: number): number {
+  fs.writeSync(fd, buffer, 0, buffer.length, offset)
+  return offset + buffer.length
+}
+
+function assertZipSize(value: number, label: string): void {
+  if (!Number.isSafeInteger(value) || value < 0 || value > 0xffffffff) {
+    throw new Error(`${label} 超过普通 zip 支持范围，请减少导出数量后重试`)
+  }
+}
+
+function createZipFromDirectory(sourceDir: string, zipPath: string): string[] {
+  const files = collectZipFiles(sourceDir)
+  if (!files.length) throw new Error('训练包为空，无法生成 zip')
+
+  fs.mkdirSync(path.dirname(zipPath), { recursive: true })
+  const tempZipPath = uniquePath(path.dirname(zipPath), `.${path.basename(zipPath)}.${process.pid}.${Date.now()}.tmp`)
+  const centralEntries: Array<{
+    nameBuffer: Buffer
+    crc: number
+    compressedSize: number
+    uncompressedSize: number
+    offset: number
+    method: 0 | 8
+    zipTime: number
+    zipDate: number
+    externalAttributes: number
+  }> = []
+
+  let fd: number | null = null
+  let offset = 0
+  try {
+    fd = fs.openSync(tempZipPath, 'w')
+    for (const file of files) {
+      const data = fs.readFileSync(file.absolutePath)
+      const deflated = zlib.deflateRawSync(data, { level: 6 })
+      const useDeflated = deflated.length < data.length
+      const body = useDeflated ? deflated : data
+      const method: 0 | 8 = useDeflated ? 8 : 0
+      const nameBuffer = Buffer.from(file.relativePath, 'utf8')
+      const { time: zipTime, date: zipDate } = getZipDateTime(file.stat.mtime)
+      const checksum = crc32(data)
+      assertZipSize(data.length, `${file.relativePath} 原始大小`)
+      assertZipSize(body.length, `${file.relativePath} 压缩大小`)
+      assertZipSize(offset, `${file.relativePath} zip 偏移`)
+
+      const localHeader = Buffer.alloc(30)
+      localHeader.writeUInt32LE(0x04034b50, 0)
+      localHeader.writeUInt16LE(20, 4)
+      localHeader.writeUInt16LE(0x0800, 6)
+      localHeader.writeUInt16LE(method, 8)
+      localHeader.writeUInt16LE(zipTime, 10)
+      localHeader.writeUInt16LE(zipDate, 12)
+      localHeader.writeUInt32LE(checksum, 14)
+      localHeader.writeUInt32LE(body.length, 18)
+      localHeader.writeUInt32LE(data.length, 22)
+      localHeader.writeUInt16LE(nameBuffer.length, 26)
+      localHeader.writeUInt16LE(0, 28)
+
+      const entryOffset = offset
+      offset = writeBufferToFd(fd, localHeader, offset)
+      offset = writeBufferToFd(fd, nameBuffer, offset)
+      offset = writeBufferToFd(fd, body, offset)
+      centralEntries.push({
+        nameBuffer,
+        crc: checksum,
+        compressedSize: body.length,
+        uncompressedSize: data.length,
+        offset: entryOffset,
+        method,
+        zipTime,
+        zipDate,
+        externalAttributes: ((file.stat.mode & 0xffff) << 16) >>> 0
+      })
+    }
+
+    const centralDirectoryOffset = offset
+    for (const entry of centralEntries) {
+      const centralHeader = Buffer.alloc(46)
+      centralHeader.writeUInt32LE(0x02014b50, 0)
+      centralHeader.writeUInt16LE(0x0314, 4)
+      centralHeader.writeUInt16LE(20, 6)
+      centralHeader.writeUInt16LE(0x0800, 8)
+      centralHeader.writeUInt16LE(entry.method, 10)
+      centralHeader.writeUInt16LE(entry.zipTime, 12)
+      centralHeader.writeUInt16LE(entry.zipDate, 14)
+      centralHeader.writeUInt32LE(entry.crc, 16)
+      centralHeader.writeUInt32LE(entry.compressedSize, 20)
+      centralHeader.writeUInt32LE(entry.uncompressedSize, 24)
+      centralHeader.writeUInt16LE(entry.nameBuffer.length, 28)
+      centralHeader.writeUInt16LE(0, 30)
+      centralHeader.writeUInt16LE(0, 32)
+      centralHeader.writeUInt16LE(0, 34)
+      centralHeader.writeUInt16LE(0, 36)
+      centralHeader.writeUInt32LE(entry.externalAttributes, 38)
+      centralHeader.writeUInt32LE(entry.offset, 42)
+      offset = writeBufferToFd(fd, centralHeader, offset)
+      offset = writeBufferToFd(fd, entry.nameBuffer, offset)
+    }
+    const centralDirectorySize = offset - centralDirectoryOffset
+    assertZipSize(centralDirectoryOffset, 'zip 中央目录偏移')
+    assertZipSize(centralDirectorySize, 'zip 中央目录大小')
+    if (centralEntries.length > 0xffff) throw new Error('zip 文件数量过多，请减少导出数量后重试')
+
+    const endHeader = Buffer.alloc(22)
+    endHeader.writeUInt32LE(0x06054b50, 0)
+    endHeader.writeUInt16LE(0, 4)
+    endHeader.writeUInt16LE(0, 6)
+    endHeader.writeUInt16LE(centralEntries.length, 8)
+    endHeader.writeUInt16LE(centralEntries.length, 10)
+    endHeader.writeUInt32LE(centralDirectorySize, 12)
+    endHeader.writeUInt32LE(centralDirectoryOffset, 16)
+    endHeader.writeUInt16LE(0, 20)
+    offset = writeBufferToFd(fd, endHeader, offset)
+    assertZipSize(offset, 'zip 总大小')
+  } catch (error) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd)
+      } catch {
+        // ignore close errors after zip creation failure
+      }
+      fd = null
+    }
+    fs.rmSync(tempZipPath, { force: true })
+    throw error
+  } finally {
+    if (fd !== null) fs.closeSync(fd)
+  }
+
+  fs.renameSync(tempZipPath, zipPath)
+  return files.map((file) => file.relativePath)
+}
+
+async function exportVoiceHistoryTrainingPackage(ids: string[]): Promise<VoiceHistoryExportResult | null> {
+  const selectedIds = Array.from(new Set(ids.filter((item) => typeof item === 'string' && item.trim()).map((item) => item.trim())))
+  if (!selectedIds.length) throw new Error('请先选择要导出的历史记录')
+
+  const allRecords = listVoiceHistory(1000).records
+  const selectedRecords = selectedIds.map((id) => allRecords.find((record) => record.id === id)).filter((item): item is VoiceHistoryRecord => !!item)
+  if (!selectedRecords.length) throw new Error('选中的记录已不存在，请刷新后重试')
+
+  const missingAudio = selectedRecords.find((record) => {
+    if (!record.wavPath) return true
+    const wavPath = safeHistoryRecordPath(record.wavPath, '音频文件')
+    return !fs.existsSync(wavPath)
+  })
+  if (missingAudio) throw new Error(`找不到音频文件：${missingAudio.wavPath || missingAudio.id}`)
+
+  const { stamp } = localDateParts()
+  const result = await dialog.showSaveDialog(mainWindow ?? undefined as any, {
+    title: '导出 SenseVoice 训练包 ZIP',
+    defaultPath: path.join(ensureHistoryDir(getConfig().historyPath), `sensevoice-training-${stamp}.zip`),
+    buttonLabel: '导出 ZIP',
+    filters: [{ name: 'ZIP 压缩包', extensions: ['zip'] }],
+    properties: ['createDirectory', 'showOverwriteConfirmation']
+  })
+  if (result.canceled || !result.filePath) return null
+
+  const zipPath = ensureZipPath(result.filePath)
+  const stagingRoot = fs.mkdtempSync(path.join(app.getPath('temp'), 'voicenote-training-'))
+  const rawPackageName = path.basename(zipPath, path.extname(zipPath)).replace(/[\\/]+/g, '').trim()
+  const packagePath = path.join(stagingRoot, rawPackageName || `sensevoice-training-${stamp}`)
+  const wavDir = path.join(packagePath, 'wavs')
+  const listDir = path.join(packagePath, 'list')
+  const dataDir = path.join(packagePath, 'data')
+  try {
+    fs.mkdirSync(wavDir, { recursive: true })
+    fs.mkdirSync(listDir, { recursive: true })
+    fs.mkdirSync(dataDir, { recursive: true })
+
+    const usedKeys = new Set<string>()
+    const wavLines: string[] = []
+    const textLines: string[] = []
+    const languageLines: string[] = []
+    const emotionLines: string[] = []
+    const eventLines: string[] = []
+    const manifestLines: string[] = []
+    const trainJsonlLines: string[] = []
+
+    selectedRecords.forEach((record, index) => {
+      const key = uniqueTrainingKey(record.id || `voice-${index + 1}`, usedKeys)
+      const wavTarget = path.join(wavDir, `${key}.wav`)
+      const wavRelative = path.posix.join('wavs', `${key}.wav`)
+      const wavSource = safeHistoryRecordPath(record.wavPath, '音频文件')
+      fs.copyFileSync(wavSource, wavTarget)
+      const text = oneLineTrainingText(record.text)
+      const language = normalizeTrainingLanguage(record.language)
+      const emotion = normalizeTrainingEmotion(record.emotion)
+      const event = normalizeTrainingEvent(record.event)
+
+      wavLines.push(`${key} ${wavRelative}`)
+      textLines.push(`${key} ${text}`)
+      languageLines.push(`${key} ${trainingTag(language)}`)
+      emotionLines.push(`${key} ${trainingTag(emotion)}`)
+      eventLines.push(`${key} ${trainingTag(event)}`)
+      trainJsonlLines.push(JSON.stringify({
+        key,
+        text_language: trainingTag(language),
+        emo_target: trainingTag(emotion),
+        event_target: trainingTag(event),
+        with_or_wo_itn: containsTrainingPunctuation(text) ? '<|withitn|>' : '<|woitn|>',
+        target: text,
+        source: wavRelative,
+        target_len: getTrainingTargetLen(text),
+        source_len: getTrainingSourceLen(record)
+      }, null, 0))
+      manifestLines.push(JSON.stringify({
+        key,
+        id: record.id,
+        createdAt: record.createdAt,
+        source: wavRelative,
+        target: text,
+        text_language: trainingTag(language),
+        emo_target: trainingTag(emotion),
+        event_target: trainingTag(event)
+      }, null, 0))
+    })
+
+    const files = [
+      'data/train.jsonl',
+      'data/val.jsonl',
+      'list/train_wav.scp',
+      'list/train_text.txt',
+      'list/train_text_language.txt',
+      'list/train_emo.txt',
+      'list/train_event.txt',
+      'manifest.jsonl',
+      'finetune_voicenote.sh',
+      'README.md'
+    ]
+    fs.writeFileSync(path.join(listDir, 'train_wav.scp'), `${wavLines.join('\n')}\n`, 'utf8')
+    fs.writeFileSync(path.join(listDir, 'train_text.txt'), `${textLines.join('\n')}\n`, 'utf8')
+    fs.writeFileSync(path.join(listDir, 'train_text_language.txt'), `${languageLines.join('\n')}\n`, 'utf8')
+    fs.writeFileSync(path.join(listDir, 'train_emo.txt'), `${emotionLines.join('\n')}\n`, 'utf8')
+    fs.writeFileSync(path.join(listDir, 'train_event.txt'), `${eventLines.join('\n')}\n`, 'utf8')
+    fs.writeFileSync(path.join(dataDir, 'train.jsonl'), `${trainJsonlLines.join('\n')}\n`, 'utf8')
+    // 少量微调只看训练 loss 时不做 train/val 切分；为了兼容 finetune.sh 的 valid_data_set_list，
+    // val.jsonl 与 train.jsonl 保持一致。
+    fs.writeFileSync(path.join(dataDir, 'val.jsonl'), `${trainJsonlLines.join('\n')}\n`, 'utf8')
+    fs.writeFileSync(path.join(packagePath, 'manifest.jsonl'), `${manifestLines.join('\n')}\n`, 'utf8')
+    const finetuneScript = `#!/usr/bin/env bash
+set -euo pipefail
+
+PACKAGE_DIR="$(cd "$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
+FUNASR_ROOT="\${FUNASR_ROOT:-/Users/jamesli/Devspace/FunASR}"
+MODEL_DIR="\${MODEL_DIR:-iic/SenseVoiceSmall}"
+OUTPUT_DIR="\${OUTPUT_DIR:-\${PACKAGE_DIR}/outputs}"
+export CUDA_VISIBLE_DEVICES="\${CUDA_VISIBLE_DEVICES:-0}"
+gpu_num=$(echo "\${CUDA_VISIBLE_DEVICES}" | awk -F "," '{print NF}')
+
+train_tool="\${FUNASR_ROOT}/funasr/bin/train_ds.py"
+deepspeed_config="\${FUNASR_ROOT}/examples/ds_stage1.json"
+train_data="\${PACKAGE_DIR}/data/train.jsonl"
+val_data="\${PACKAGE_DIR}/data/val.jsonl"
+log_file="\${OUTPUT_DIR}/log.txt"
+
+mkdir -p "\${OUTPUT_DIR}"
+cd "\${PACKAGE_DIR}"
+
+DISTRIBUTED_ARGS="
+    --nnodes \${WORLD_SIZE:-1} \\
+    --nproc_per_node \${gpu_num} \\
+    --node_rank \${RANK:-0} \\
+    --master_addr \${MASTER_ADDR:-127.0.0.1} \\
+    --master_port \${MASTER_PORT:-26669}
+"
+
+torchrun \${DISTRIBUTED_ARGS} \\
+"\${train_tool}" \\
+++model="\${MODEL_DIR}" \\
+++train_data_set_list="\${train_data}" \\
+++valid_data_set_list="\${val_data}" \\
+++dataset_conf.data_split_num=1 \\
+++dataset_conf.batch_sampler="BatchSampler" \\
+++dataset_conf.batch_size=6000 \\
+++dataset_conf.sort_size=1024 \\
+++dataset_conf.batch_type="token" \\
+++dataset_conf.num_workers=4 \\
+++train_conf.max_epoch=50 \\
+++train_conf.log_interval=1 \\
+++train_conf.resume=true \\
+++train_conf.validate_interval=2000 \\
+++train_conf.save_checkpoint_interval=2000 \\
+++train_conf.keep_nbest_models=20 \\
+++train_conf.avg_nbest_model=10 \\
+++train_conf.use_deepspeed=false \\
+++train_conf.deepspeed_config="\${deepspeed_config}" \\
+++optim_conf.lr=0.0002 \\
+++output_dir="\${OUTPUT_DIR}" &> "\${log_file}"
+`
+    fs.writeFileSync(path.join(packagePath, 'finetune_voicenote.sh'), finetuneScript, 'utf8')
+    fs.chmodSync(path.join(packagePath, 'finetune_voicenote.sh'), 0o755)
+    fs.writeFileSync(path.join(packagePath, 'README.md'), `# SenseVoice 训练导出包
+
+本目录由 voiceNote 历史页导出，共 ${selectedRecords.length} 条语音。
+
+## 文件
+
+- \`data/train.jsonl\`: 可直接给 FunASR \`finetune.sh\` 使用的训练 JSONL。
+- \`data/val.jsonl\`: 与 \`train.jsonl\` 相同；少量微调不切分验证集，仅用于兼容脚本参数。
+- \`wavs/\`: 已复制的 16k 单声道 wav 音频。
+- \`list/train_wav.scp\`: 训练音频列表，右侧是相对路径。
+- \`list/train_text.txt\`: 人工修正后的文本标注。
+- \`list/train_text_language.txt\`: 语种标签，默认中文 \`<|zh|>\`。
+- \`list/train_emo.txt\`: 情绪标签，默认中立 \`<|NEUTRAL|>\`。
+- \`list/train_event.txt\`: 事件标签，默认 \`<|Speech|>\`。
+- \`manifest.jsonl\`: voiceNote 导出清单，方便排查原始记录；训练不会读取它。
+- \`finetune_voicenote.sh\`: 便携训练脚本。
+
+## 直接训练
+
+拷贝到别的机器后，只要保持本目录结构不变即可。音频路径写成了 \`wavs/xxx.wav\` 相对路径，所以需要从导出包根目录启动训练。
+
+推荐直接运行本包内脚本：
+
+\`\`\`bash
+cd /path/to/this-package
+FUNASR_ROOT=/path/to/FunASR bash finetune_voicenote.sh
+\`\`\`
+
+如果仍使用 FunASR 原始 \`finetune.sh\`，也可以把数据路径改成：
+
+\`\`\`bash
+train_data="/path/to/this-package/data/train.jsonl"
+val_data="/path/to/this-package/data/val.jsonl"
+\`\`\`
+
+但要注意：FunASR 对 JSONL 里的相对音频路径按训练进程当前工作目录解析；若不用本包的 \`finetune_voicenote.sh\`，请先 \`cd\` 到本导出包根目录，或把 JSONL 的 \`source\` 改成绝对路径。
+
+本导出包已经生成 JSONL，不需要再运行 \`sensevoice2jsonl\`。
+
+## 上传 OSS
+
+导出结果是一个 zip 文件，直接上传整个 zip 即可，例如：
+
+\`\`\`bash
+/Users/jamesli/Documents/tools/ossutil-2.3.0-mac-arm64/ossutil \\
+  -c ~/Documents/tools/ossutil-2.3.0-mac-arm64/.ossutilconfig \\
+  cp /path/to/${path.basename(zipPath)} oss://voice-note-src/ \\
+  --region cn-shanghai \\
+  -e oss-cn-shanghai.aliyuncs.com
+\`\`\`
+`, 'utf8')
+
+    createZipFromDirectory(packagePath, zipPath)
+    log.info('[history] exported training package zip', { zipPath, count: selectedRecords.length })
+    return {
+      ok: true,
+      packagePath: zipPath,
+      zipPath,
+      count: selectedRecords.length,
+      files,
+      message: `已导出 ${selectedRecords.length} 条训练样本 ZIP`
+    }
+  } finally {
+    fs.rmSync(stagingRoot, { recursive: true, force: true })
+  }
+}
+
+async function clearVoiceHistory(): Promise<{ historyPath: string; records: VoiceHistoryRecord[] }> {
+  const historyPath = ensureHistoryDir(getConfig().historyPath)
+  let entries: string[] = []
+  try {
+    entries = fs.readdirSync(historyPath)
+  } catch {
+    return { historyPath, records: [] }
+  }
+
+  for (const entry of entries) {
+    const target = path.join(historyPath, entry)
+    try {
+      await shell.trashItem(target)
+    } catch (error) {
+      log.warn('[history] trash failed, removing directly', { target, error })
+      try {
+        fs.rmSync(target, { recursive: true, force: true })
+      } catch (removeError) {
+        log.warn('[history] remove failed', { target, error: removeError })
+      }
+    }
+  }
+
+  return listVoiceHistory()
 }
 
 async function decodePartial(): Promise<void> {
@@ -750,13 +2107,13 @@ async function decodePartial(): Promise<void> {
   // 录音过程不做累计音频反复推理，避免卡顿。
   if (getConfig().engine === 'funasr-onnx') return
   const now = Date.now()
-  if (now - lastPartialAt < 1300) return
+  if (now - lastPartialAt < 900) return
   lastPartialAt = now
   partialDecodeBusy = true
   const snapshot = pcm16ToFloat32(samplesToPcm16FromChunks(false))
   try {
     await ensureRecognizerLoaded()
-    const text = await asr.recognize(snapshot, 16000)
+    const text = sanitizeRecognitionText(await asr.recognize(snapshot, 16000))
     if (text && text !== lastPartialText) {
       lastPartialText = text
       sendVoice('voice:partial', { text, elapsedMs: Date.now() - sessionStartedAt })
@@ -772,31 +2129,41 @@ async function finishRecognitionAndInsert(): Promise<void> {
   isAwaitingAudioFinish = false
   const elapsedMs = Date.now() - sessionStartedAt
   const sampleCount = audioSampleCount
+  const modeAtFinish = voiceSessionMode
   let text = ''
   let inserted = false
   let shouldHoldOverlay = false
+  let hasRecognitionError = false
+  let finalSamples: Int16Array | null = null
 
   try {
     if (sampleCount < 16000 * 0.18) {
       sendVoice('voice:status', { message: '录音太短，已取消', tone: 'info' })
       if (voiceSessionMode === 'note') sendNoteStatus('录音太短，已取消', 'info')
     } else {
-      await ensureRecognizerLoaded()
-      text = await asr.recognizePcm16(samplesToPcm16FromChunks(true), 16000)
-      if (!text) text = lastPartialText
-      if (text) {
-        sendVoice('voice:final', { text, elapsedMs, inserted: false })
-        if (voiceSessionMode === 'note') {
-          sendMain('note:dictation-final', { text, elapsedMs })
-          sendNoteStatus('已插入语音内容', 'success')
-          inserted = true
-        } else {
-          inserted = await insertTextAtCursor(text)
-        }
-      } else {
-        sendVoice('voice:status', { message: '没有识别到有效语音', tone: 'info' })
-        if (voiceSessionMode === 'note') sendNoteStatus('没有识别到有效语音', 'info')
+      finalSamples = trimSilencePcm16(samplesToPcm16FromChunks(true), 16000)
+      if (finalSamples.length < 16000 * 0.18) {
+        sendVoice('voice:status', { message: '有效语音太短，已取消', tone: 'info' })
+        if (voiceSessionMode === 'note') sendNoteStatus('有效语音太短，已取消', 'info')
         shouldHoldOverlay = true
+      } else {
+        await ensureRecognizerLoaded()
+        text = sanitizeRecognitionText(await asr.recognizePcm16(finalSamples, 16000))
+        if (!text) text = lastPartialText
+        if (text) {
+          sendVoice('voice:partial', { text, elapsedMs })
+          if (voiceSessionMode === 'note') {
+            sendMain('note:dictation-final', { text, elapsedMs })
+            sendNoteStatus('已插入语音内容', 'success')
+            inserted = true
+          } else {
+            inserted = await insertTextAtCursor(text)
+          }
+        } else {
+          sendVoice('voice:status', { message: '没有识别到有效语音', tone: 'info' })
+          if (voiceSessionMode === 'note') sendNoteStatus('没有识别到有效语音', 'info')
+          shouldHoldOverlay = true
+        }
       }
     }
   } catch (error) {
@@ -805,13 +2172,18 @@ async function finishRecognitionAndInsert(): Promise<void> {
     sendVoice('voice:status', { message, tone: 'error' })
     if (voiceSessionMode === 'note') sendNoteStatus(message, 'error')
     shouldHoldOverlay = true
+    hasRecognitionError = true
   } finally {
+    if (text && finalSamples) {
+      saveVoiceHistoryRecord({ samples: finalSamples, text, elapsedMs, mode: modeAtFinish, inserted })
+    }
     if (text) sendVoice('voice:final', { text, elapsedMs, inserted })
     voiceSessionMode = 'paste'
+    const hideDelay = text ? 850 : hasRecognitionError ? 3200 : shouldHoldOverlay ? 1500 : 650
     setTimeout(() => {
       hideVoiceWindow()
       resetAudioBuffer()
-    }, text ? 980 : shouldHoldOverlay ? 5200 : 2200)
+    }, hideDelay)
   }
 }
 
@@ -892,20 +2264,36 @@ function registerRightOptionHook(showPrompt = true): void {
     uIOhook.removeAllListeners?.('keyup')
     uIOhook.on('keydown', (event: { keycode: number }) => {
       if (event.keycode !== rightOption) return
+      const now = Date.now()
+      if (now < hotkeyReadyAt) {
+        log.info('[hotkey] keydown ignored: startup grace', { now, hotkeyReadyAt })
+        return
+      }
+      if (hotkeyStopTimer) {
+        // 部分键盘/系统会在长按 Option 时发出极短的 keyup/keydown 抖动。
+        // 如果这里不吞掉，旧会话会先停掉、随后又开新会话，看起来就是两个识别框先后闪出。
+        clearPendingHotkeyStop()
+        rightOptionDown = true
+        log.info('[hotkey] keydown absorbed: stop debounce', { seq: voiceSessionSeq, audioSampleCount })
+        return
+      }
       if (rightOptionDown) return
-      if (Date.now() - lastRightOptionUpAt < 180) return
+      if (now - lastRightOptionUpAt < hotkeyRetriggerGuardMs) return
       rightOptionDown = true
-      startVoiceSession(getHotkeySessionMode()).catch((err) => log.error(err))
+      log.info('[hotkey] keydown', { seq: voiceSessionSeq, isRecording, isStartingVoiceSession, isAwaitingAudioFinish })
+      scheduleHotkeyStart()
     })
     uIOhook.on('keyup', (event: { keycode: number }) => {
       if (event.keycode !== rightOption) return
-      if (!rightOptionDown && !isRecording) return
+      if (!rightOptionDown && !isRecording && !hotkeyStartTimer) return
       rightOptionDown = false
       lastRightOptionUpAt = Date.now()
-      stopVoiceSession().catch((err) => log.error(err))
+      log.info('[hotkey] keyup', { seq: voiceSessionSeq, isRecording, isStartingVoiceSession, isAwaitingAudioFinish, audioSampleCount })
+      scheduleHotkeyStop()
     })
     uIOhook.start()
     hookStarted = true
+    hotkeyReadyAt = Date.now() + hotkeyStartupGraceMs
     if (hookRetryTimer) {
       clearInterval(hookRetryTimer)
       hookRetryTimer = null
@@ -996,14 +2384,58 @@ ipcMain.handle('model:open-directory', async (_event, modelPath?: string) => {
   return true
 })
 ipcMain.handle('model:download', () => startModelDownload())
-ipcMain.handle('note:load', () => loadNoteFile())
-ipcMain.handle('note:save', (_event, content: string) => saveNoteFile(typeof content === 'string' ? content : ''))
-ipcMain.handle('note:reveal', async () => {
-  const file = getNoteFilePath()
-  if (!fs.existsSync(file)) saveNoteFile(getDefaultNoteContent())
-  shell.showItemInFolder(file)
+ipcMain.handle('note:workspace', () => getNoteWorkspacePayload())
+ipcMain.handle('note:choose-workspace', async () => {
+  const result = await dialog.showOpenDialog(mainWindow ?? undefined as any, {
+    title: '选择 Markdown 工作目录',
+    properties: ['openDirectory', 'createDirectory']
+  })
+  if (result.canceled || !result.filePaths[0]) return null
+  const workspacePath = ensureWorkspaceDir(result.filePaths[0])
+  const currentNotePath = getDefaultNoteFilePath(workspacePath)
+  persistConfigPatch({ workspacePath, currentNotePath }, false)
+  return loadNoteFile(currentNotePath)
+})
+ipcMain.handle('note:load', (_event, filePath?: string) => loadNoteFile(typeof filePath === 'string' ? filePath : undefined))
+ipcMain.handle('note:save', (_event, content: string, filePath?: string) => saveNoteFile(typeof content === 'string' ? content : '', typeof filePath === 'string' ? filePath : undefined))
+ipcMain.handle('note:new-file', (_event, parentDir?: string, name?: string) => createNoteFile(typeof parentDir === 'string' ? parentDir : undefined, typeof name === 'string' ? name : '未命名.md'))
+ipcMain.handle('note:new-folder', (_event, parentDir?: string, name?: string) => createNoteDirectory(typeof parentDir === 'string' ? parentDir : undefined, typeof name === 'string' ? name : '新建文件夹'))
+ipcMain.handle('note:rename', (_event, targetPath: string, nextName: string) => renameNoteEntry(targetPath, nextName))
+ipcMain.handle('note:delete', (_event, targetPath: string) => deleteNoteEntry(targetPath))
+ipcMain.handle('note:search', (_event, query: string, rootPath?: string) => searchNoteFiles(typeof query === 'string' ? query : '', typeof rootPath === 'string' ? rootPath : undefined))
+ipcMain.handle('note:reveal', async (_event, targetPath?: string) => {
+  const workspacePath = ensureWorkspaceDir(getConfig().workspacePath)
+  const file = targetPath && isPathInside(workspacePath, targetPath) ? targetPath : getNoteFilePath()
+  if (!fs.existsSync(file) && file.toLowerCase().endsWith('.md')) saveNoteFile(getDefaultNoteContent(), file)
+  if (fs.existsSync(file) && fs.statSync(file).isDirectory()) await shell.openPath(file)
+  else shell.showItemInFolder(file)
   return true
 })
+ipcMain.handle('history:list', () => listVoiceHistory())
+ipcMain.handle('history:choose-directory', async () => {
+  const result = await dialog.showOpenDialog(mainWindow ?? undefined as any, {
+    title: '选择语音历史记录目录',
+    properties: ['openDirectory', 'createDirectory']
+  })
+  if (result.canceled || !result.filePaths[0]) return null
+  const historyPath = ensureHistoryDir(result.filePaths[0])
+  persistConfigPatch({ historyPath }, false)
+  return listVoiceHistory()
+})
+ipcMain.handle('history:open-directory', async () => {
+  const dir = ensureHistoryDir(getConfig().historyPath)
+  await shell.openPath(dir)
+  return true
+})
+ipcMain.handle('history:clear', () => clearVoiceHistory())
+ipcMain.handle('history:update-record', (_event, id: string, patch: VoiceHistoryRecordPatch) => (
+  updateVoiceHistoryRecord(typeof id === 'string' ? id : '', patch && typeof patch === 'object' ? patch : {})
+))
+ipcMain.handle('history:get-audio', (_event, id: string) => getVoiceHistoryAudio(typeof id === 'string' ? id : ''))
+ipcMain.handle('history:delete-record', (_event, id: string) => deleteVoiceHistoryRecord(typeof id === 'string' ? id : ''))
+ipcMain.handle('history:export-training-package', (_event, ids: string[]) => (
+  exportVoiceHistoryTrainingPackage(Array.isArray(ids) ? ids : [])
+))
 ipcMain.handle('asr:reload', async () => {
   try {
     asr.unload()
@@ -1038,9 +2470,12 @@ ipcMain.handle('permissions:request-accessibility', () => {
   return systemPreferences.isTrustedAccessibilityClient(true)
 })
 ipcMain.handle('voice:demo', async () => {
-  showVoiceWindow()
   sendVoice('voice:begin', { startedAt: Date.now() })
   sendVoice('voice:partial', { text: '按住右 Option 开始语音输入，松开后自动上屏。', elapsedMs: 0 })
+  setTimeout(() => {
+    armVoiceWindow()
+    showVoiceWindow()
+  }, 40)
   setTimeout(() => sendVoice('voice:final', { text: '已完成', elapsedMs: 900, inserted: false }), 900)
   setTimeout(hideVoiceWindow, 1900)
   return true
@@ -1074,15 +2509,32 @@ ipcMain.handle('voice:hide', () => {
   return true
 })
 
-ipcMain.on('voice:capture-ready', () => sendVoice('voice:status', { message: '麦克风已开启，正在听写…', tone: 'success' }))
+ipcMain.on('voice:capture-ready', () => {
+  // getUserMedia 成功不代表已经采到音频。这里绝不显示窗口；
+  // 等 voice:audio-chunk 收到第一批真实麦克风样本后再 show，避免麦克风未启动前闪出一个假识别框。
+  if (!isRecording) return
+  log.info('[voice] capture-ready', { seq: voiceSessionSeq, audioSampleCount })
+  sendVoice('voice:status', { message: '麦克风准备中…', tone: 'info' })
+})
 ipcMain.on('voice:capture-failed', (_event, message: string) => {
   log.error('[voice] capture failed', message)
+  isRecording = false
+  isStartingVoiceSession = false
+  isAwaitingAudioFinish = false
+  voiceSessionSeq += 1
+  foregroundAppAtSessionStart = null
+  armVoiceWindow()
+  showVoiceWindow()
   sendVoice('voice:status', { message, tone: 'error' })
+  setTimeout(hideVoiceWindow, 3200)
 })
 ipcMain.on('voice:audio-chunk', (_event, payload: { samples?: ArrayLike<number>; sampleRate?: number }) => {
   if (!isRecording || !payload?.samples?.length) return
+  const wasEmpty = audioSampleCount === 0
   // Renderer already resamples to 16 kHz. Keep sampleRate in payload for future extension.
   appendAudioSamples(payload.samples)
+  if (wasEmpty) log.info('[voice] first audio chunk', { seq: voiceSessionSeq, samples: payload.samples.length, audioSampleCount })
+  showVoiceWindowAfterAudioStarted()
   void decodePartial()
 })
 ipcMain.on('voice:audio-finished', () => {
@@ -1093,15 +2545,12 @@ ipcMain.on('voice:audio-finished', () => {
 if (gotSingleInstanceLock) {
   app.whenReady().then(async () => {
     app.setName(appDisplayName)
-
-    if (process.platform === 'darwin') {
-      const icon = nativeImage.createFromPath(getAppIconPath())
-      if (!icon.isEmpty()) app.dock?.setIcon(icon)
-      app.dock?.show()
-    }
+    registerVoiceHistoryAudioProtocol()
+    applyAppIcon()
 
     createMainWindow()
-    createVoiceWindow()
+    setTimeout(applyAppIcon, 250)
+    setTimeout(applyAppIcon, 1200)
     registerRightOptionHook()
     scheduleRecognizerPreload('startup', getStartupPreloadDelayMs())
 
@@ -1111,7 +2560,6 @@ if (gotSingleInstanceLock) {
 
     app.on('activate', () => {
       createMainWindow()
-      if (!voiceWindow || voiceWindow.isDestroyed()) createVoiceWindow()
     })
   })
 }
@@ -1123,6 +2571,8 @@ app.on('before-quit', () => {
   } catch { /* noop */ }
   if (hookRetryTimer) clearInterval(hookRetryTimer)
   if (preloadTimer) clearTimeout(preloadTimer)
+  clearPendingHotkeyStart()
+  clearPendingHotkeyStop()
   if (downloadProcess) downloadProcess.kill()
   asr.unload()
 })

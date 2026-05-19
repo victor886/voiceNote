@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Settings } from './components/Settings'
 import { Notepad } from './components/Notepad'
 import { VoiceOverlay } from './components/VoiceOverlay'
+import { History } from './components/History'
 
 function App() {
   const [route, setRoute] = useState(window.location.hash || '#/')
@@ -14,6 +15,7 @@ function App() {
 
   if (route === '#/voice' || route === '#voice') return <VoiceOverlay />
   if (route === '#/settings' || route === '#settings') return <Settings />
+  if (route === '#/history' || route === '#history') return <History />
   return <Notepad />
 }
 

@@ -11,6 +11,9 @@ export interface AppConfig {
   modelPath: string
   sherpaModelPath: string
   funasrModelPath: string
+  workspacePath: string
+  currentNotePath: string
+  historyPath: string
   /**
    * Backward-compatible config flag. For the colleague FunASR engine we now
    * intentionally force the small quantized model (model_quant.onnx).

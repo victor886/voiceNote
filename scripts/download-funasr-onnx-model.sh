@@ -3,7 +3,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 MODEL_DIR="${VOICENOTE_FUNASR_MODEL_DIR:-$ROOT_DIR/models/sensevoice-onnx-custom/v1.0.0}"
 ZIP_PATH="${VOICENOTE_FUNASR_MODEL_ZIP:-/tmp/voicenote-sensevoice-onnx-model.zip}"
-URL="${VOICENOTE_FUNASR_MODEL_URL:-https://github.com/victor886/voiceIME2/releases/download/sensevoice-onnx-v1.0.0/sensevoice-onnx-model.zip}"
+URL="${VOICENOTE_FUNASR_MODEL_URL:-https://github.com/victor886/voiceNote/releases/download/sensevoice-onnx-v1.0.0/voicenote-sensevoice-onnx-model.zip}"
 
 mkdir -p "$(dirname "$ZIP_PATH")" "$MODEL_DIR"
 

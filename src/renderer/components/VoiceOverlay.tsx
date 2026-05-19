@@ -31,7 +31,7 @@ function downsampleTo16kPcm(input: Float32Array, inputRate: number): Int16Array 
   return output
 }
 
-function compactLatestText(text: string, maxChars = 88): string {
+function compactLatestText(text: string, maxChars = 96): string {
   const normalized = text.replace(/\s+/g, ' ').trim()
   if (normalized.length <= maxChars) return normalized
   // 不再做横向 DOM 滚动，避免卡顿；直接保留最新尾部内容，前面用省略号表示被挤掉。
@@ -45,6 +45,7 @@ export function VoiceOverlay() {
   const [finalText, setFinalText] = useState('')
   const [isRecording, setIsRecording] = useState(false)
   const [isFinishing, setIsFinishing] = useState(false)
+  const [hasSession, setHasSession] = useState(false)
   const [elapsedMs, setElapsedMs] = useState(0)
 
   const startedAtRef = useRef(0)
@@ -55,6 +56,7 @@ export function VoiceOverlay() {
   const sinkRef = useRef<GainNode | null>(null)
   const tickerRef = useRef<number | null>(null)
   const stoppingRef = useRef(false)
+  const partialFrameRef = useRef<number | null>(null)
 
   useEffect(() => {
     // 语音悬浮窗是透明 BrowserWindow。这里把 html/body/root 也改成透明，
@@ -153,6 +155,7 @@ export function VoiceOverlay() {
 
   useEffect(() => {
     const offBegin = window.voiceIme.onVoiceBegin(async ({ startedAt }) => {
+      setHasSession(true)
       startedAtRef.current = startedAt
       setElapsedMs(0)
       setPartial('')
@@ -164,7 +167,7 @@ export function VoiceOverlay() {
       if (tickerRef.current) window.clearInterval(tickerRef.current)
       tickerRef.current = window.setInterval(() => {
         setElapsedMs(Date.now() - startedAtRef.current)
-      }, 200)
+      }, 250)
       await startCapture()
     })
 
@@ -181,6 +184,7 @@ export function VoiceOverlay() {
     })
 
     const offCancel = window.voiceIme.onVoiceCancel(() => {
+      setHasSession(true)
       setIsRecording(false)
       setIsFinishing(false)
       setPartial('')
@@ -197,10 +201,14 @@ export function VoiceOverlay() {
     })
 
     const offPartial = window.voiceIme.onVoicePartial(({ text, elapsedMs }) => {
-      setPartial(text)
-      setElapsedMs(elapsedMs)
-      setStatus('正在流式识别…')
-      setTone('success')
+      if (partialFrameRef.current) window.cancelAnimationFrame(partialFrameRef.current)
+      partialFrameRef.current = window.requestAnimationFrame(() => {
+        setPartial(text)
+        setElapsedMs(elapsedMs)
+        setStatus((prev) => prev === '正在流式识别…' ? prev : '正在流式识别…')
+        setTone('success')
+        partialFrameRef.current = null
+      })
     })
 
     const offFinal = window.voiceIme.onVoiceFinal(({ text, elapsedMs, inserted }) => {
@@ -216,12 +224,13 @@ export function VoiceOverlay() {
     return () => {
       offBegin(); offEnd(); offCancel(); offStatus(); offPartial(); offFinal()
       if (tickerRef.current) window.clearInterval(tickerRef.current)
+      if (partialFrameRef.current) window.cancelAnimationFrame(partialFrameRef.current)
       void cleanupAudio()
     }
   }, [])
 
   const seconds = Math.max(0, elapsedMs / 1000).toFixed(1)
-  const displayText = finalText || partial || (isRecording ? '请开始说话…' : isFinishing ? '正在整理文字…' : '按住右 Option 启动语音输入')
+  const displayText = finalText || partial || (isRecording ? '请开始说话…' : isFinishing ? '正在整理文字…' : '')
   const compactText = useMemo(() => compactLatestText(displayText), [displayText])
   const isError = tone === 'error'
   const iconClass = finalText
@@ -233,36 +242,24 @@ export function VoiceOverlay() {
         : 'bg-emerald-100 text-emerald-600'
 
   return (
-    <div className="w-screen h-screen bg-transparent flex items-center justify-center px-3">
-      <div className={`relative overflow-hidden w-full h-[78px] rounded-[22px] shadow-xl ring-1 ring-black/5 backdrop-blur-xl flex items-center gap-2.5 px-3.5 transition-all duration-200 ${
-        isError ? 'bg-rose-50/88' : 'bg-white/82'
+    <div className="flex h-screen w-screen items-center justify-center bg-transparent px-2">
+      {!hasSession ? null : <div className={`relative flex h-[72px] w-full min-w-0 items-center gap-2.5 overflow-hidden rounded-[22px] px-3 shadow-lg ring-1 ring-black/10 ${
+        isError ? 'bg-rose-50' : 'bg-white'
       }`}>
-        {isRecording && (
-          <div className="absolute inset-0 opacity-35">
-            <div className="h-full w-1/3 bg-emerald-100 blur-2xl animate-[shimmer_1.8s_linear_infinite]" />
-          </div>
-        )}
-
-        <div className={`relative w-10 h-10 rounded-2xl flex items-center justify-center shrink-0 ${iconClass}`}>
-          {isRecording && <div className="absolute inset-0 rounded-2xl bg-emerald-200/45 animate-[voice-pulse_1.1s_ease-in-out_infinite]" />}
-          {finalText ? <Check className="relative w-5 h-5" /> : tone === 'error' ? <X className="relative w-5 h-5" /> : isFinishing ? <Loader2 className="relative w-5 h-5 animate-spin" /> : <Mic className="relative w-5 h-5" />}
+        <div className={`relative w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${iconClass}`}>
+          {finalText ? <Check className="relative w-4 h-4" /> : tone === 'error' ? <X className="relative w-4 h-4" /> : isFinishing ? <Loader2 className="relative w-4 h-4 animate-spin" /> : <Mic className="relative w-4 h-4" />}
         </div>
 
         <div className="relative min-w-0 flex-1 text-slate-950">
-          <div className="flex items-center gap-2 text-[11px] font-semibold text-slate-500 mb-1">
-            <span className="truncate">{status}</span>
-            <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] tabular-nums text-slate-600">{seconds}s</span>
+          <div className="mb-1 flex min-w-0 items-center gap-1.5 text-[10px] font-bold text-slate-600">
+            <span className="min-w-0 flex-1 truncate">{status}</span>
+            <span className="shrink-0 rounded-full bg-slate-200 px-1.5 py-0.5 text-[10px] tabular-nums text-slate-700">{seconds}s</span>
           </div>
-          <div className="max-h-[44px] overflow-hidden whitespace-pre-wrap break-words text-[13px] leading-[17px] font-extrabold tracking-wide" title={displayText}>
+          <div className="max-h-[42px] overflow-hidden whitespace-pre-wrap break-words text-[12px] leading-[14px] font-black tracking-wide" title={displayText}>
             {compactText}
           </div>
         </div>
-
-        <div className="relative hidden md:flex flex-col items-end gap-1 text-slate-500 shrink-0">
-          <span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-black text-slate-800">右 Option</span>
-          <span className="text-[11px]">松开完成</span>
-        </div>
-      </div>
+      </div>}
     </div>
   )
 }

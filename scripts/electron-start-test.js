@@ -40,16 +40,25 @@ setTimeout(() => {
       console.error('[electron-start] FAIL: renderer text was not captured')
       process.exit(1)
     }
-    const layoutLine = output.split(/\r?\n/).find((line) => line.includes('[e2e] main-window-layout')) || ''
-    const layoutJson = layoutLine.match(/\{.*\}/)?.[0]
-    if (layoutJson) {
+    const layoutLines = output.split(/\r?\n/).filter((line) => line.includes('[e2e]') && line.includes('-layout'))
+    if (layoutLines.length < 3) {
+      console.error(`[electron-start] FAIL: expected route layout audits, got ${layoutLines.length}`)
+      process.exit(1)
+    }
+    for (const layoutLine of layoutLines) {
+      const layoutJson = layoutLine.match(/\{.*\}/)?.[0]
+      if (!layoutJson) continue
       const layout = JSON.parse(layoutJson)
       if (layout.docScrollHeight > layout.innerHeight + 2 || layout.bodyScrollHeight > layout.innerHeight + 2) {
-        console.error(`[electron-start] FAIL: settings page scrolls vertically: ${layoutJson}`)
+        console.error(`[electron-start] FAIL: page scrolls vertically: ${layoutJson}`)
+        process.exit(1)
+      }
+      if (layout.overlapCount > 0) {
+        console.error(`[electron-start] FAIL: visible controls overlap: ${layoutJson}`)
         process.exit(1)
       }
     }
-    console.log('[electron-start] PASS: app stayed alive for 8s, renderer loaded, no vertical page scroll')
+    console.log('[electron-start] PASS: app stayed alive for 8s, renderer loaded, route layouts have no page scroll or visible control overlap')
     process.exit(0)
   }
 }, 8000)

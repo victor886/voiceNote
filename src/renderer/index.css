@@ -11,7 +11,8 @@
 * { box-sizing: border-box; }
 html, body, #root { width: 100%; height: 100%; margin: 0; }
 body { -webkit-font-smoothing: antialiased; overflow: hidden; }
-button { font: inherit; }
+button { font: inherit; min-width: 0; }
+svg { display: block; flex-shrink: 0; }
 
 .notepad-editor {
   font-family: "SF Pro Text", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;

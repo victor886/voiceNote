@@ -6,6 +6,9 @@ const defaultConfig: AppConfig = {
   modelPath: '',
   sherpaModelPath: '',
   funasrModelPath: '',
+  workspacePath: '',
+  currentNotePath: '',
+  historyPath: '',
   funasrQuantize: true,
   hotwordsPath: '',
   language: 'zh',
@@ -94,9 +97,17 @@ export function Settings() {
     setTimeout(() => void refresh(), 1200)
   }
 
+  const chooseHistoryDir = async () => {
+    const result = await window.voiceIme.chooseVoiceHistoryDirectory()
+    if (!result) return
+    const saved = await window.voiceIme.getConfig()
+    setConfig(saved)
+    setMessage(`历史记录目录已更新：${result.historyPath}`)
+  }
+
   return (
     <div className="h-screen w-screen overflow-hidden bg-[#fbfaf7] text-stone-950">
-      <div className="mx-auto flex h-full max-w-[980px] flex-col px-8 py-10">
+      <div className="mx-auto flex h-full max-w-[980px] flex-col px-8 pb-4 pt-10">
         <header className="flex h-12 shrink-0 items-center justify-between">
           <button
             type="button"
@@ -108,8 +119,8 @@ export function Settings() {
           <div className="text-[13px] font-semibold tracking-[0.24em] text-stone-400">设置</div>
         </header>
 
-        <main className="min-h-0 flex-1 overflow-hidden py-6">
-          <div className="h-full overflow-auto rounded-[28px] border border-stone-200 bg-white p-6 shadow-[0_30px_90px_rgba(41,37,36,0.08)]">
+        <main className="min-h-0 flex-1 overflow-hidden pb-2 pt-6">
+          <div className="h-full overflow-auto rounded-[28px] border border-stone-200 bg-white p-6 shadow-[0_18px_50px_rgba(41,37,36,0.06)]">
             <section className={classNames(
               'rounded-3xl border p-5',
               modelReady ? 'border-emerald-200 bg-emerald-50/60' : 'border-amber-200 bg-amber-50/70'
@@ -208,6 +219,23 @@ export function Settings() {
                   {selfTest.message}{selfTest.text ? `：${selfTest.text}` : ''}（{selfTest.elapsedMs}ms）
                 </p>
               )}
+            </section>
+
+            <section className="mt-5 rounded-3xl border border-stone-200 p-5">
+              <h2 className="font-black">训练数据 / 历史记录</h2>
+              <p className="mt-2 text-sm leading-6 text-stone-500">
+                每次识别完成后会在本地保存一份 wav、txt 和 json 元数据，包含语言、模型、时间和文本，方便后续训练/微调。
+              </p>
+              <div className="mt-3 flex gap-2">
+                <input
+                  value={config.historyPath}
+                  readOnly
+                  className="min-w-0 flex-1 rounded-2xl border border-stone-200 bg-stone-50 px-4 py-3 font-mono text-xs outline-none"
+                />
+                <button onClick={chooseHistoryDir} className="inline-flex items-center gap-2 rounded-2xl border border-stone-200 bg-white px-4 py-3 text-sm font-bold hover:bg-stone-50">
+                  <FolderOpen className="h-4 w-4" /> 选择
+                </button>
+              </div>
             </section>
 
             <section className="mt-5 rounded-3xl border border-stone-200 p-5">
