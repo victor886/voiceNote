@@ -2,10 +2,11 @@ import { useEffect, useMemo, useState } from 'react'
 import { ArrowLeft, CheckCircle2, FolderOpen, Gauge, Loader2, ShieldCheck } from 'lucide-react'
 
 const defaultConfig: AppConfig = {
-  engine: 'funasr-onnx',
+  engine: 'qwen3-asr',
   modelPath: '',
   sherpaModelPath: '',
   funasrModelPath: '',
+  qwenAsrModelPath: '',
   workspacePath: '',
   currentNotePath: '',
   historyPath: '',
@@ -30,11 +31,15 @@ export function Settings() {
 
   const modelReady = !!modelCheck?.ok
   const subtitle = useMemo(() => modelCheck?.message || '正在检测本地量化模型…', [modelCheck])
-  const engineLabel = config.engine === 'funasr-onnx' ? '微调量化 FunASR' : '原版 SenseVoice int8'
+  const engineLabel = config.engine === 'funasr-onnx'
+    ? '微调量化 FunASR'
+    : config.engine === 'qwen3-asr'
+      ? 'Qwen3-ASR'
+      : '原版 SenseVoice int8'
 
   const refresh = async (nextConfig?: AppConfig) => {
     const cfg = nextConfig || await window.voiceIme.getConfig()
-    const normalized = { ...cfg, engine: cfg.engine || 'funasr-onnx', funasrQuantize: true }
+    const normalized = { ...cfg, engine: cfg.engine || 'qwen3-asr', funasrQuantize: true }
     setConfig(normalized)
     const [check, perms] = await Promise.all([
       window.voiceIme.checkModel(normalized.modelPath, normalized.engine),
@@ -64,7 +69,9 @@ export function Settings() {
     if (!dir) return
     const patch = config.engine === 'funasr-onnx'
       ? { modelPath: dir, funasrModelPath: dir }
-      : { modelPath: dir, sherpaModelPath: dir }
+      : config.engine === 'qwen3-asr'
+        ? { modelPath: dir, qwenAsrModelPath: dir }
+        : { modelPath: dir, sherpaModelPath: dir }
     setConfig((prev) => ({ ...prev, ...patch }))
     await save(patch)
   }
@@ -72,6 +79,8 @@ export function Settings() {
   const switchEngine = async (engine: AppConfig['engine']) => {
     const modelPath = engine === 'funasr-onnx'
       ? (config.funasrModelPath || config.modelPath)
+      : engine === 'qwen3-asr'
+        ? (config.qwenAsrModelPath || config.modelPath)
       : (config.sherpaModelPath || config.modelPath)
     const patch = { engine, modelPath, funasrQuantize: true }
     setConfig((prev) => ({ ...prev, ...patch }))
@@ -130,7 +139,7 @@ export function Settings() {
                   <h1 className="text-xl font-black">本地量化模型 · {engineLabel}</h1>
                   <p className="mt-2 max-w-2xl text-sm leading-6 text-stone-600">{subtitle}</p>
                   <div className="mt-3 inline-flex rounded-full bg-white/80 px-3 py-1 text-xs font-black text-stone-600">
-                    固定使用 model_quant.onnx / model.int8.onnx，不加载大模型
+                    支持 model_quant.onnx / model.int8.onnx / Qwen3-ASR-0.6B 本地模型
                   </div>
                 </div>
                 <span className={classNames('shrink-0 rounded-full px-3 py-1 text-xs font-black', modelReady ? 'bg-emerald-600 text-white' : 'bg-amber-500 text-white')}>
@@ -150,6 +159,7 @@ export function Settings() {
                     className="mt-2 w-full rounded-2xl border border-stone-200 bg-stone-50 px-4 py-3 text-sm outline-none focus:ring-2 focus:ring-stone-200"
                   >
                     <option value="funasr-onnx">微调量化 FunASR（model_quant.onnx）</option>
+                    <option value="qwen3-asr">Qwen3-ASR（Qwen3-ASR-0.6B）</option>
                     <option value="sherpa">原版 SenseVoice int8（model.int8.onnx）</option>
                   </select>
                 </label>
@@ -162,7 +172,9 @@ export function Settings() {
                     const modelPath = event.target.value
                     setConfig(config.engine === 'funasr-onnx'
                       ? { ...config, modelPath, funasrModelPath: modelPath }
-                      : { ...config, modelPath, sherpaModelPath: modelPath })
+                      : config.engine === 'qwen3-asr'
+                        ? { ...config, modelPath, qwenAsrModelPath: modelPath }
+                        : { ...config, modelPath, sherpaModelPath: modelPath })
                   }}
                   className="min-w-0 flex-1 rounded-2xl border border-stone-200 bg-stone-50 px-4 py-3 font-mono text-xs outline-none focus:ring-2 focus:ring-stone-200"
                 />
@@ -206,6 +218,8 @@ export function Settings() {
               <div className="mt-4 flex flex-wrap gap-2">
                 <button onClick={() => save(config.engine === 'funasr-onnx'
                   ? { engine: config.engine, modelPath: config.modelPath, funasrModelPath: config.modelPath, funasrQuantize: true }
+                  : config.engine === 'qwen3-asr'
+                    ? { engine: config.engine, modelPath: config.modelPath, qwenAsrModelPath: config.modelPath, funasrQuantize: true }
                   : { engine: config.engine, modelPath: config.modelPath, sherpaModelPath: config.modelPath, funasrQuantize: true })} disabled={loading} className="inline-flex items-center gap-2 rounded-2xl bg-stone-950 px-4 py-3 text-sm font-bold text-white hover:bg-stone-800 disabled:opacity-50">
                   {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />} 保存
                 </button>

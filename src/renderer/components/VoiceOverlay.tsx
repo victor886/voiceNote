@@ -2,6 +2,9 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { Check, Loader2, Mic, X } from 'lucide-react'
 
 type Tone = 'info' | 'success' | 'error'
+// 松开 Option 后短暂保温麦克风，避免连续说话冷启动；
+// 但不要保留太久，否则 macOS 会显示还在使用麦克风。
+const micWarmReleaseDelayMs = 700
 
 function floatToPcm16(value: number): number {
   const clipped = Math.max(-1, Math.min(1, Number.isFinite(value) ? value : 0))
@@ -56,7 +59,12 @@ export function VoiceOverlay() {
   const sinkRef = useRef<GainNode | null>(null)
   const tickerRef = useRef<number | null>(null)
   const stoppingRef = useRef(false)
+  const captureActiveRef = useRef(false)
+  const captureStartTokenRef = useRef(0)
+  const audioOpenPromiseRef = useRef<Promise<void> | null>(null)
+  const audioResourceGenerationRef = useRef(0)
   const partialFrameRef = useRef<number | null>(null)
+  const micReleaseTimerRef = useRef<number | null>(null)
 
   useEffect(() => {
     // 语音悬浮窗是透明 BrowserWindow。这里把 html/body/root 也改成透明，
@@ -68,8 +76,18 @@ export function VoiceOverlay() {
     })
   }, [])
 
-  const cleanupAudio = async () => {
-    stoppingRef.current = true
+  const clearMicReleaseTimer = () => {
+    if (micReleaseTimerRef.current) {
+      window.clearTimeout(micReleaseTimerRef.current)
+      micReleaseTimerRef.current = null
+    }
+  }
+
+  const releaseAudioResources = async (markStopping = true) => {
+    audioResourceGenerationRef.current += 1
+    clearMicReleaseTimer()
+    if (markStopping) stoppingRef.current = true
+    captureActiveRef.current = false
     const processor = processorRef.current
     if (processor) {
       processor.onaudioprocess = null
@@ -100,53 +118,154 @@ export function VoiceOverlay() {
       try { await ctx.close() } catch { /* noop */ }
     }
     audioContextRef.current = null
+  }
 
+  const stopUnclaimedResources = async (stream: MediaStream, ctx?: AudioContext) => {
+    stream.getTracks().forEach((track) => track.stop())
+    if (ctx && ctx.state !== 'closed') {
+      try { await ctx.close() } catch { /* noop */ }
+    }
+  }
+
+  const scheduleMicRelease = () => {
+    clearMicReleaseTimer()
+    micReleaseTimerRef.current = window.setTimeout(() => {
+      micReleaseTimerRef.current = null
+      void releaseAudioResources()
+    }, micWarmReleaseDelayMs)
+  }
+
+  const isWarmAudioReady = () => {
+    const stream = mediaStreamRef.current
+    const ctx = audioContextRef.current
+    return !!stream &&
+      stream.getTracks().some((track) => track.readyState === 'live') &&
+      !!ctx &&
+      ctx.state !== 'closed' &&
+      !!processorRef.current &&
+      !!sourceRef.current
+  }
+
+  const ensureAudioResources = async () => {
+    clearMicReleaseTimer()
+    if (isWarmAudioReady()) {
+      const ctx = audioContextRef.current
+      if (ctx?.state === 'suspended') await ctx.resume()
+      return
+    }
+
+    if (audioOpenPromiseRef.current) {
+      await audioOpenPromiseRef.current
+      const ctx = audioContextRef.current
+      if (ctx?.state === 'suspended') await ctx.resume()
+      if (!isWarmAudioReady()) throw new Error('麦克风未就绪')
+      return
+    }
+
+    await releaseAudioResources(false)
+    const generation = audioResourceGenerationRef.current
+    audioOpenPromiseRef.current = (async () => {
+      let stream: MediaStream | null = null
+      let ctx: AudioContext | null = null
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            channelCount: 1,
+            sampleRate: 16000,
+            sampleSize: 16,
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true
+          },
+          video: false
+        })
+        const AudioContextCtor = window.AudioContext || (window as any).webkitAudioContext
+        try {
+          ctx = new AudioContextCtor({ sampleRate: 16000 })
+        } catch {
+          ctx = new AudioContextCtor()
+        }
+        const source = ctx.createMediaStreamSource(stream)
+        const processor = ctx.createScriptProcessor(2048, 1, 1)
+        const sink = ctx.createGain()
+        sink.gain.value = 0
+        processor.onaudioprocess = (event) => {
+          if (stoppingRef.current || !captureActiveRef.current) return
+          const channel = event.inputBuffer.getChannelData(0)
+          const samples = downsampleTo16kPcm(channel, ctx?.sampleRate || 16000)
+          window.voiceIme.sendAudioChunk(samples, 16000)
+        }
+        source.connect(processor)
+        processor.connect(sink)
+        sink.connect(ctx.destination)
+        if (ctx.state === 'suspended') await ctx.resume()
+
+        if (audioResourceGenerationRef.current !== generation) {
+          processor.onaudioprocess = null
+          try { processor.disconnect() } catch { /* noop */ }
+          try { source.disconnect() } catch { /* noop */ }
+          try { sink.disconnect() } catch { /* noop */ }
+          await stopUnclaimedResources(stream, ctx)
+          return
+        }
+
+        mediaStreamRef.current = stream
+        audioContextRef.current = ctx
+        sourceRef.current = source
+        processorRef.current = processor
+        sinkRef.current = sink
+        stream = null
+        ctx = null
+      } finally {
+        if (stream) await stopUnclaimedResources(stream, ctx || undefined)
+      }
+    })()
+
+    try {
+      await audioOpenPromiseRef.current
+    } finally {
+      audioOpenPromiseRef.current = null
+    }
+
+    if (!isWarmAudioReady()) throw new Error('麦克风未就绪')
+  }
+
+  const prewarmMic = async () => {
+    if (captureActiveRef.current) return
+    try {
+      await ensureAudioResources()
+      if (!captureActiveRef.current) scheduleMicRelease()
+    } catch {
+      // 预热失败不打扰用户；真正按住录音时再展示错误。
+    }
+  }
+
+  const finishCaptureForRecognition = (keepWarm = true) => {
+    captureStartTokenRef.current += 1
+    stoppingRef.current = true
+    captureActiveRef.current = false
     window.voiceIme.audioCaptureFinished()
+    if (keepWarm) scheduleMicRelease()
+    else void releaseAudioResources()
   }
 
   const startCapture = async () => {
+    const token = captureStartTokenRef.current + 1
+    captureStartTokenRef.current = token
+    clearMicReleaseTimer()
     stoppingRef.current = false
+    captureActiveRef.current = false
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          channelCount: 1,
-          sampleRate: 16000,
-          sampleSize: 16,
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true
-        },
-        video: false
-      })
-      mediaStreamRef.current = stream
-      const AudioContextCtor = window.AudioContext || (window as any).webkitAudioContext
-      let ctx: AudioContext
-      try {
-        ctx = new AudioContextCtor({ sampleRate: 16000 })
-      } catch {
-        ctx = new AudioContextCtor()
-      }
-      audioContextRef.current = ctx
-      const source = ctx.createMediaStreamSource(stream)
-      sourceRef.current = source
-      const processor = ctx.createScriptProcessor(2048, 1, 1)
-      processorRef.current = processor
-      processor.onaudioprocess = (event) => {
-        if (stoppingRef.current) return
-        const channel = event.inputBuffer.getChannelData(0)
-        const samples = downsampleTo16kPcm(channel, ctx.sampleRate)
-        window.voiceIme.sendAudioChunk(samples, 16000)
-      }
-      const sink = ctx.createGain()
-      sink.gain.value = 0
-      sinkRef.current = sink
-      source.connect(processor)
-      processor.connect(sink)
-      sink.connect(ctx.destination)
-      if (ctx.state === 'suspended') await ctx.resume()
+      await ensureAudioResources()
+      if (captureStartTokenRef.current !== token || stoppingRef.current) return
+      stoppingRef.current = false
+      captureActiveRef.current = true
       window.voiceIme.audioCaptureReady()
     } catch (error) {
+      if (captureStartTokenRef.current !== token || stoppingRef.current) return
       const message = error instanceof Error ? error.message : String(error)
+      captureActiveRef.current = false
+      stoppingRef.current = true
       setStatus(`麦克风启动失败：${message}`)
       setTone('error')
       window.voiceIme.audioCaptureFailed(message)
@@ -154,6 +273,10 @@ export function VoiceOverlay() {
   }
 
   useEffect(() => {
+    const offPrewarm = window.voiceIme.onVoiceMicPrewarm(() => {
+      void prewarmMic()
+    })
+
     const offBegin = window.voiceIme.onVoiceBegin(async ({ startedAt }) => {
       setHasSession(true)
       startedAtRef.current = startedAt
@@ -180,7 +303,7 @@ export function VoiceOverlay() {
         window.clearInterval(tickerRef.current)
         tickerRef.current = null
       }
-      void cleanupAudio()
+      finishCaptureForRecognition(true)
     })
 
     const offCancel = window.voiceIme.onVoiceCancel(() => {
@@ -192,7 +315,7 @@ export function VoiceOverlay() {
       setStatus('已取消')
       setTone('info')
       if (tickerRef.current) window.clearInterval(tickerRef.current)
-      void cleanupAudio()
+      finishCaptureForRecognition(true)
     })
 
     const offStatus = window.voiceIme.onVoiceStatus(({ message, tone }) => {
@@ -222,10 +345,10 @@ export function VoiceOverlay() {
     })
 
     return () => {
-      offBegin(); offEnd(); offCancel(); offStatus(); offPartial(); offFinal()
+      offPrewarm(); offBegin(); offEnd(); offCancel(); offStatus(); offPartial(); offFinal()
       if (tickerRef.current) window.clearInterval(tickerRef.current)
       if (partialFrameRef.current) window.cancelAnimationFrame(partialFrameRef.current)
-      void cleanupAudio()
+      void releaseAudioResources()
     }
   }, [])
 

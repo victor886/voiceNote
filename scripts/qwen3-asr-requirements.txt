@@ -1,0 +1,4 @@
+qwen-asr==0.0.6
+torch>=2.6
+soundfile==0.13.1
+librosa==0.11.0

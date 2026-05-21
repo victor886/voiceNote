@@ -19,7 +19,10 @@
     "start:debug": "cross-env VOICENOTE_OPEN_DEVTOOLS=1 npm run start",
     "setup-funasr-runtime": "bash scripts/setup-funasr-onnx-runtime.sh",
     "download-funasr-model": "bash scripts/download-funasr-onnx-model.sh",
-    "test:funasr-smoke": "npm run build && node scripts/funasr-smoke-test.js"
+    "test:funasr-smoke": "npm run build && node scripts/funasr-smoke-test.js",
+    "setup-qwen-runtime": "bash scripts/setup-qwen3-asr-runtime.sh",
+    "download-qwen-model": "bash scripts/download-qwen3-asr-model.sh",
+    "test:qwen-smoke": "npm run build && node scripts/qwen3-asr-smoke-test.js"
   },
   "build": {
     "appId": "com.jamesli.voicenote",

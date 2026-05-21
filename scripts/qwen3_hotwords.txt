@@ -1,0 +1,11 @@
+# One hotword or domain term per line.
+# Lines starting with # are ignored.
+ASR
+Hackthon
+STT
+TTS
+Voicebot
+Impl
+Dialogue
+Arc Mutex
+GUGPU

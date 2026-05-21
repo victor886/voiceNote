@@ -41,6 +41,7 @@ declare global {
       cancelVoice: () => Promise<boolean>
       hideVoiceWindow: () => Promise<boolean>
       onVoiceBegin: (callback: (payload: { startedAt: number }) => void) => () => void
+      onVoiceMicPrewarm: (callback: () => void) => () => void
       onVoiceEndRequest: (callback: () => void) => () => void
       onVoiceCancel: (callback: () => void) => () => void
       onVoiceStatus: (callback: (payload: { message: string; tone?: 'info' | 'success' | 'error' }) => void) => () => void
@@ -53,10 +54,11 @@ declare global {
   }
 
   interface AppConfig {
-    engine: 'sherpa' | 'funasr-onnx'
+    engine: 'sherpa' | 'funasr-onnx' | 'qwen3-asr'
     modelPath: string
     sherpaModelPath: string
     funasrModelPath: string
+    qwenAsrModelPath: string
     workspacePath: string
     currentNotePath: string
     historyPath: string

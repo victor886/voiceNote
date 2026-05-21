@@ -61,6 +61,19 @@ function getProjectFunasrModelPath(): string {
   return candidates.find((candidate) => fs.existsSync(candidate)) || candidates[0]
 }
 
+function getProjectQwenAsrModelPath(): string {
+  const appPathModel = path.join(app.getAppPath(), 'models', 'qwen3-asr', 'Qwen3-ASR-0.6B')
+  if (isDev) return appPathModel
+
+  const candidates = [
+    path.join(process.resourcesPath, 'models', 'qwen3-asr', 'Qwen3-ASR-0.6B'),
+    appPathModel,
+    path.join(process.cwd(), 'models', 'qwen3-asr', 'Qwen3-ASR-0.6B'),
+    path.join(path.dirname(app.getAppPath()), 'models', 'qwen3-asr', 'Qwen3-ASR-0.6B')
+  ]
+  return candidates.find((candidate) => fs.existsSync(candidate)) || candidates[0]
+}
+
 function getAppIconCandidates(): string[] {
   return [
     path.join(app.getAppPath(), 'assets', 'app-icon.png'),
@@ -80,9 +93,17 @@ function getAppIconPath(): string {
   return candidates.find((candidate) => fs.existsSync(candidate)) || candidates[0]
 }
 
-function applyAppIcon(): void {
+let cachedAppIcon: Electron.NativeImage | null = null
+let cachedAppIconPath = ''
+let lastAppIconApplyAt = 0
+
+function getCachedAppIcon(): { icon: Electron.NativeImage; iconPath: string } | null {
+  if (cachedAppIcon && !cachedAppIcon.isEmpty()) {
+    return { icon: cachedAppIcon, iconPath: cachedAppIconPath }
+  }
+
   let iconPath = ''
-  let icon = nativeImage.createEmpty()
+  let icon: Electron.NativeImage = nativeImage.createEmpty()
   for (const candidate of getAppIconCandidates()) {
     if (!fs.existsSync(candidate)) continue
     const loaded = nativeImage.createFromPath(candidate)
@@ -94,7 +115,20 @@ function applyAppIcon(): void {
     icon = loaded
     break
   }
-  if (icon.isEmpty()) return
+  if (icon.isEmpty()) return null
+  cachedAppIcon = icon
+  cachedAppIconPath = iconPath
+  return { icon, iconPath }
+}
+
+function applyAppIcon(force = false): void {
+  const now = Date.now()
+  // app.dock.show()/setIcon 在 macOS 上偶尔会触发 Dock/窗口层级重算；
+  // 按 Option 显示浮层时不要反复调用，启动阶段需要时再强制应用。
+  if (!force && now - lastAppIconApplyAt < 3000) return
+  const loaded = getCachedAppIcon()
+  if (!loaded) return
+  const { icon, iconPath } = loaded
   if (process.platform === 'darwin') {
     // 保持应用为普通 Dock 应用，避免语音浮层创建/显示时 Dock 图标被系统隐藏。
     app.setActivationPolicy('regular')
@@ -104,6 +138,7 @@ function applyAppIcon(): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.setIcon(icon)
   }
+  lastAppIconApplyAt = now
   // 语音识别窗口只是无焦点透明浮层，不应拥有/覆盖窗口图标；
   // 只给 Dock 和主笔记窗口设置 app 图标，避免按右 Option 时 Dock 图标变化。
   log.info('[app-icon] applied', iconPath)
@@ -112,13 +147,15 @@ function applyAppIcon(): void {
 function getDefaultConfig(): AppConfig {
   const sherpaModelPath = getProjectModelPath()
   const funasrModelPath = getProjectFunasrModelPath()
+  const qwenAsrModelPath = getProjectQwenAsrModelPath()
   const workspacePath = getDefaultWorkspacePath()
   const historyPath = getDefaultHistoryPath()
   return {
-    engine: 'funasr-onnx',
-    modelPath: funasrModelPath,
+    engine: 'qwen3-asr',
+    modelPath: qwenAsrModelPath,
     sherpaModelPath,
     funasrModelPath,
+    qwenAsrModelPath,
     workspacePath,
     currentNotePath: getDefaultNoteFilePath(workspacePath),
     historyPath,
@@ -143,6 +180,21 @@ function isUsableFunasrModelDir(modelPath: string): boolean {
   const supportFiles = ['config.yaml', 'am.mvn', 'chn_jpn_yue_eng_ko_spectok.bpe.model', 'tokens.json']
     .every((name) => fs.existsSync(path.join(modelPath, name)))
   return modelFile && supportFiles
+}
+
+function isUsableQwenAsrModelDir(modelPath: string): boolean {
+  if (!modelPath) return false
+  try {
+    const hasConfig = fs.existsSync(path.join(modelPath, 'config.json'))
+    const hasWeights = fs.readdirSync(modelPath).some((name) => (
+      name.endsWith('.safetensors') ||
+      name === 'pytorch_model.bin' ||
+      /^pytorch_model-\d+-of-\d+\.bin$/.test(name)
+    ))
+    return hasConfig && hasWeights
+  } catch {
+    return false
+  }
 }
 
 const asr = new VoiceRecognitionService()
@@ -247,19 +299,23 @@ let voiceWindowReady = false
 let voiceWindowReadyPromise: Promise<void> | null = null
 let voiceWindowDisplayArmed = false
 let voiceWindowShownForSession = false
+let voiceWindowBoundsKey = ''
 let rightOptionDown = false
 let lastRightOptionUpAt = 0
 let hotkeyStartTimer: NodeJS.Timeout | null = null
 let hotkeyStopTimer: NodeJS.Timeout | null = null
 let hotkeyReadyAt = 0
+let micPrewarmInFlight = false
 let isQuitting = false
 let voiceHistoryAudioProtocolRegistered = false
 const gotSingleInstanceLock = app.requestSingleInstanceLock()
-const hotkeyHoldDelayMs = 220
+// 右 Option 长按启动：保留一点防误触，但尽量短，手感更跟手。
+const hotkeyHoldDelayMs = 160
 const hotkeyStartupGraceMs = 700
 const hotkeyRetriggerGuardMs = 220
 const hotkeyStopDebounceMs = 140
 const voiceWindowMinSamplesBeforeShow = 1600
+const voiceWindowOffscreenBounds = { width: 1, height: 1, x: -10000, y: -10000 }
 
 log.initialize()
 log.transports.file.level = 'info'
@@ -665,6 +721,7 @@ function getConfig(): AppConfig {
   config.engine = config.engine || defaults.engine
   config.sherpaModelPath = config.sherpaModelPath || defaults.sherpaModelPath
   config.funasrModelPath = config.funasrModelPath || defaults.funasrModelPath
+  config.qwenAsrModelPath = config.qwenAsrModelPath || defaults.qwenAsrModelPath
   config.workspacePath = config.workspacePath || defaults.workspacePath
   config.currentNotePath = config.currentNotePath || defaults.currentNotePath
   config.historyPath = config.historyPath || defaults.historyPath
@@ -674,6 +731,13 @@ function getConfig(): AppConfig {
     if (!isUsableFunasrModelDir(config.modelPath)) {
       const fallback = config.funasrModelPath || getProjectFunasrModelPath()
       if (fallback !== config.modelPath && isUsableFunasrModelDir(fallback)) {
+        return { ...config, modelPath: fallback }
+      }
+    }
+  } else if (config.engine === 'qwen3-asr') {
+    if (!isUsableQwenAsrModelDir(config.modelPath)) {
+      const fallback = config.qwenAsrModelPath || getProjectQwenAsrModelPath()
+      if (fallback !== config.modelPath && isUsableQwenAsrModelDir(fallback)) {
         return { ...config, modelPath: fallback }
       }
     }
@@ -704,10 +768,15 @@ function persistConfigPatch(patch: Partial<AppConfig>, reloadRecognizer = true):
 function saveConfig(patch: Partial<AppConfig>): AppConfig {
   const next = { ...getConfig(), ...patch }
   if (patch.engine && !patch.modelPath) {
-    next.modelPath = patch.engine === 'funasr-onnx' ? next.funasrModelPath : next.sherpaModelPath
+    next.modelPath = patch.engine === 'funasr-onnx'
+      ? next.funasrModelPath
+      : patch.engine === 'qwen3-asr'
+        ? next.qwenAsrModelPath
+        : next.sherpaModelPath
   }
   if (patch.modelPath) {
     if (next.engine === 'funasr-onnx') next.funasrModelPath = patch.modelPath
+    else if (next.engine === 'qwen3-asr') next.qwenAsrModelPath = patch.modelPath
     else next.sherpaModelPath = patch.modelPath
   }
   if (next.engine === 'funasr-onnx') next.funasrQuantize = true
@@ -847,22 +916,24 @@ function positionVoiceWindow(): void {
   const { x, y, width, height } = display.workArea
   const winWidth = Math.min(520, Math.max(360, Math.floor(width * 0.28)))
   const winHeight = 88
-  voiceWindow.setBounds({
+  const bounds = {
     width: winWidth,
     height: winHeight,
     x: Math.floor(x + (width - winWidth) / 2),
     y: Math.floor(y + height - winHeight - 10)
-  })
+  }
+  const key = `${bounds.x},${bounds.y},${bounds.width},${bounds.height}`
+  if (voiceWindowBoundsKey === key) return
+  voiceWindow.setBounds(bounds)
+  voiceWindowBoundsKey = key
 }
 
 function parkVoiceWindowOffscreen(): void {
   if (!voiceWindow || voiceWindow.isDestroyed()) return
-  voiceWindow.setBounds({
-    width: 1,
-    height: 1,
-    x: -10000,
-    y: -10000
-  })
+  const key = `${voiceWindowOffscreenBounds.x},${voiceWindowOffscreenBounds.y},${voiceWindowOffscreenBounds.width},${voiceWindowOffscreenBounds.height}`
+  if (voiceWindowBoundsKey === key) return
+  voiceWindow.setBounds(voiceWindowOffscreenBounds)
+  voiceWindowBoundsKey = key
 }
 
 function createVoiceWindow(): void {
@@ -870,6 +941,7 @@ function createVoiceWindow(): void {
   voiceWindowShownForSession = false
   voiceWindowReady = false
   voiceWindowReadyPromise = null
+  voiceWindowBoundsKey = ''
   voiceWindow = new BrowserWindow({
     width: 1,
     height: 1,
@@ -895,8 +967,7 @@ function createVoiceWindow(): void {
       backgroundThrottling: false
     }
   })
-  // 创建语音浮层后也重新确认 Dock 图标；浮层本身不设置 icon。
-  applyAppIcon()
+  // 浮层本身不设置 icon；Dock 图标只在启动/主窗口创建时处理，避免按 Option 时层级闪动。
   voiceWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
   voiceWindow.setAlwaysOnTop(true, 'floating')
   voiceWindow.setFocusable(false)
@@ -912,6 +983,14 @@ function createVoiceWindow(): void {
   })
   voiceWindowReadyPromise = new Promise((resolve) => {
     const finish = () => {
+      // 预先把透明浮层 show 到屏外，让系统提前创建合成层。
+      // 后续按 Option 只需要移动 + 调透明度，不再经历首帧 showInactive 的闪烁。
+      if (voiceWindow && !voiceWindow.isDestroyed()) {
+        try { voiceWindow.setOpacity(0) } catch { /* noop */ }
+        try { parkVoiceWindowOffscreen() } catch { /* noop */ }
+        try { voiceWindow.showInactive() } catch { /* noop */ }
+        try { voiceWindow.blur() } catch { /* noop */ }
+      }
       voiceWindowReady = true
       resolve()
     }
@@ -929,6 +1008,7 @@ function createVoiceWindow(): void {
     voiceWindowShownForSession = false
     voiceWindowReady = false
     voiceWindowReadyPromise = null
+    voiceWindowBoundsKey = ''
   })
 }
 
@@ -983,18 +1063,17 @@ function showVoiceWindow(): void {
   voiceWindow.setFocusable(false)
   voiceWindow.setIgnoreMouseEvents(true)
   voiceWindow.setOpacity(1)
-  voiceWindow.showInactive()
+  if (!voiceWindow.isVisible()) voiceWindow.showInactive()
   voiceWindow.blur()
-  // 某些 macOS/Electron 组合在显示无焦点透明浮层时会短暂重算 Dock 图标；
-  // 显示后立即恢复 app Dock 图标，确保按右 Option 时 Dock 图标不消失/不变空。
-  applyAppIcon()
-  setTimeout(applyAppIcon, 80)
   log.info('[voice-window] shown', { seq: voiceSessionSeq, audioSampleCount, bounds: voiceWindow.getBounds() })
 }
 
 function showVoiceWindowAfterAudioStarted(): void {
   if (voiceWindowShownForSession) return
-  if (!isRecording || audioSampleCount < voiceWindowMinSamplesBeforeShow) return
+  const minSamplesBeforeShow = getConfig().engine === 'qwen3-asr'
+    ? Math.max(voiceWindowMinSamplesBeforeShow, 4800)
+    : voiceWindowMinSamplesBeforeShow
+  if (!isRecording || audioSampleCount < minSamplesBeforeShow) return
   voiceWindowShownForSession = true
   armVoiceWindow()
   log.info('[voice-window] arm after audio', { seq: voiceSessionSeq, audioSampleCount })
@@ -1005,7 +1084,7 @@ function showVoiceWindowAfterAudioStarted(): void {
 function hideVoiceWindow(): void {
   log.info('[voice-window] hide', { seq: voiceSessionSeq, isRecording, isAwaitingAudioFinish, audioSampleCount })
   disarmVoiceWindow()
-  if (voiceWindow && !voiceWindow.isDestroyed()) voiceWindow.hide()
+  // 不真正 hide：保持透明浮层常驻屏外，下一次 Option 只移动/调 opacity，避免首帧屏闪。
 }
 
 function getPermissionStatus() {
@@ -1033,12 +1112,26 @@ function getRecognizerRuntimeConfig(config = getConfig()) {
 
 async function ensureRecognizerLoaded(): Promise<void> {
   const config = getConfig()
-  const loadingMessage = config.engine === 'funasr-onnx' ? '正在加载 FunASR 量化小模型…' : '正在加载 SenseVoice int8 模型…'
-  sendVoice('voice:status', { message: loadingMessage, tone: 'info' })
-  if (voiceSessionMode === 'note') sendNoteStatus(loadingMessage, 'info')
-  await asr.load(getRecognizerRuntimeConfig(config))
-  sendVoice('voice:status', { message: '模型就绪，正在听写…', tone: 'success' })
-  if (voiceSessionMode === 'note') sendNoteStatus('模型就绪，正在听写…', 'success')
+  const loadingMessage = config.engine === 'funasr-onnx'
+    ? '正在加载 FunASR 量化小模型…'
+    : config.engine === 'qwen3-asr'
+      ? '正在加载 Qwen3-ASR 模型…'
+      : '正在加载 SenseVoice int8 模型…'
+  let loadingStatusShown = false
+  const loadingStatusTimer = setTimeout(() => {
+    loadingStatusShown = true
+    sendVoice('voice:status', { message: loadingMessage, tone: 'info' })
+    if (voiceSessionMode === 'note') sendNoteStatus(loadingMessage, 'info')
+  }, 220)
+  try {
+    await asr.load(getRecognizerRuntimeConfig(config))
+  } finally {
+    clearTimeout(loadingStatusTimer)
+  }
+  if (loadingStatusShown) {
+    sendVoice('voice:status', { message: '模型就绪，正在听写…', tone: 'success' })
+    if (voiceSessionMode === 'note') sendNoteStatus('模型就绪，正在听写…', 'success')
+  }
 }
 
 async function preloadRecognizer(reason: string): Promise<void> {
@@ -1069,9 +1162,9 @@ function scheduleRecognizerPreload(reason: string, delayMs = 1200): void {
 
 function getStartupPreloadDelayMs(): number {
   const config = getConfig()
-  // 演示默认模型是 FunASR 量化版：启动后尽早把 Python worker + ONNX Runtime 预热好。
-  // 这样用户第一次按右 Option 时不需要临时加载 230MB 模型。
-  return config.engine === 'funasr-onnx' ? 250 : 800
+  // FunASR/Qwen 都是常驻 Python worker：启动后尽早预热好。
+  // Qwen3-ASR 约 1.7GB：稍等主界面/透明浮层首帧稳定后再后台加载，避免刚启动 UI 卡顿。
+  return config.engine === 'funasr-onnx' ? 250 : config.engine === 'qwen3-asr' ? 800 : 800
 }
 
 async function startVoiceSession(mode: 'paste' | 'note' = 'paste'): Promise<void> {
@@ -1129,6 +1222,17 @@ function scheduleHotkeyStart(): void {
     if (!rightOptionDown || isRecording || isAwaitingAudioFinish || isStartingVoiceSession) return
     startVoiceSession(mode).catch((err) => log.error(err))
   }, hotkeyHoldDelayMs)
+}
+
+function requestMicPrewarm(): void {
+  if (micPrewarmInFlight || isRecording || isStartingVoiceSession) return
+  micPrewarmInFlight = true
+  ensureVoiceWindowReady()
+    .then(() => sendVoice('voice:mic-prewarm'))
+    .catch((error) => log.warn('[voice] mic prewarm failed', error))
+    .finally(() => {
+      micPrewarmInFlight = false
+    })
 }
 
 function scheduleHotkeyStop(): void {
@@ -2103,9 +2207,9 @@ async function clearVoiceHistory(): Promise<{ historyPath: string; records: Voic
 
 async function decodePartial(): Promise<void> {
   if (!isRecording || partialDecodeBusy || audioSampleCount < 16000 * 0.6) return
-  // 微调版 FunASR ONNX 是离线 Python 推理，加载后最终识别即可；
+  // 微调版 FunASR ONNX / Qwen3-ASR 都是离线 Python 推理，加载后最终识别即可；
   // 录音过程不做累计音频反复推理，避免卡顿。
-  if (getConfig().engine === 'funasr-onnx') return
+  if (getConfig().engine === 'funasr-onnx' || getConfig().engine === 'qwen3-asr') return
   const now = Date.now()
   if (now - lastPartialAt < 900) return
   lastPartialAt = now
@@ -2281,6 +2385,7 @@ function registerRightOptionHook(showPrompt = true): void {
       if (now - lastRightOptionUpAt < hotkeyRetriggerGuardMs) return
       rightOptionDown = true
       log.info('[hotkey] keydown', { seq: voiceSessionSeq, isRecording, isStartingVoiceSession, isAwaitingAudioFinish })
+      requestMicPrewarm()
       scheduleHotkeyStart()
     })
     uIOhook.on('keyup', (event: { keycode: number }) => {
@@ -2328,16 +2433,29 @@ function startModelDownload(): { ok: boolean; message: string } {
   if (downloadProcess) return { ok: false, message: '模型下载已在进行中' }
   const config = getConfig()
   const isFunasr = config.engine === 'funasr-onnx'
-  const script = path.join(app.getAppPath(), 'scripts', isFunasr ? 'download-funasr-onnx-model.sh' : 'download-sensevoice-small.sh')
+  const isQwen = config.engine === 'qwen3-asr'
+  const scriptName = isFunasr
+    ? 'download-funasr-onnx-model.sh'
+    : isQwen
+      ? 'download-qwen3-asr-model.sh'
+      : 'download-sensevoice-small.sh'
+  const script = path.join(app.getAppPath(), 'scripts', scriptName)
   if (!fs.existsSync(script)) return { ok: false, message: `下载脚本不存在：${script}` }
 
-  sendMain('model:download-log', { line: isFunasr ? '开始下载微调 FunASR ONNX 模型…' : '开始下载 sherpa-onnx SenseVoice Small 模型…' })
+  sendMain('model:download-log', {
+    line: isFunasr
+      ? '开始下载微调 FunASR ONNX 模型…'
+      : isQwen
+        ? '开始下载 Qwen3-ASR-0.6B 模型…'
+        : '开始下载 sherpa-onnx SenseVoice Small 模型…'
+  })
   downloadProcess = spawn('bash', [script], {
     cwd: app.getAppPath(),
     env: {
       ...process.env,
       VOICENOTE_MODEL_DIR: path.join(app.getAppPath(), 'models', 'sensevoice-small', modelRepoName),
-      VOICENOTE_FUNASR_MODEL_DIR: path.join(app.getAppPath(), 'models', 'sensevoice-onnx-custom', 'v1.0.0')
+      VOICENOTE_FUNASR_MODEL_DIR: path.join(app.getAppPath(), 'models', 'sensevoice-onnx-custom', 'v1.0.0'),
+      VOICENOTE_QWEN_ASR_MODEL_DIR: path.join(app.getAppPath(), 'models', 'qwen3-asr', 'Qwen3-ASR-0.6B')
     }
   })
 
@@ -2351,12 +2469,16 @@ function startModelDownload(): { ok: boolean; message: string } {
   downloadProcess.on('close', (code) => {
     const ok = code === 0
     downloadProcess = null
-      const defaultPath = isFunasr
+    const defaultPath = isFunasr
       ? path.join(app.getAppPath(), 'models', 'sensevoice-onnx-custom', 'v1.0.0')
-      : path.join(app.getAppPath(), 'models', 'sensevoice-small', modelRepoName)
+      : isQwen
+        ? path.join(app.getAppPath(), 'models', 'qwen3-asr', 'Qwen3-ASR-0.6B')
+        : path.join(app.getAppPath(), 'models', 'sensevoice-small', modelRepoName)
     if (ok) saveConfig(isFunasr
       ? { engine: 'funasr-onnx', modelPath: defaultPath, funasrModelPath: defaultPath, funasrQuantize: true }
-      : { engine: 'sherpa', modelPath: defaultPath, sherpaModelPath: defaultPath, funasrQuantize: true })
+      : isQwen
+        ? { engine: 'qwen3-asr', modelPath: defaultPath, qwenAsrModelPath: defaultPath, funasrQuantize: true }
+        : { engine: 'sherpa', modelPath: defaultPath, sherpaModelPath: defaultPath, funasrQuantize: true })
     sendMain('model:download-log', {
       line: ok ? '模型下载完成，可以开始使用。' : `模型下载失败，退出码：${code}`,
       done: true,
@@ -2546,11 +2668,14 @@ if (gotSingleInstanceLock) {
   app.whenReady().then(async () => {
     app.setName(appDisplayName)
     registerVoiceHistoryAudioProtocol()
-    applyAppIcon()
+    applyAppIcon(true)
 
     createMainWindow()
-    setTimeout(applyAppIcon, 250)
-    setTimeout(applyAppIcon, 1200)
+    setTimeout(() => {
+      ensureVoiceWindowReady().catch((error) => log.warn('[voice-window] preload failed', error))
+    }, 400)
+    setTimeout(() => applyAppIcon(), 250)
+    setTimeout(() => applyAppIcon(true), 1200)
     registerRightOptionHook()
     scheduleRecognizerPreload('startup', getStartupPreloadDelayMs())
 

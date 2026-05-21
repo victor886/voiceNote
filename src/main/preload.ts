@@ -45,6 +45,7 @@ contextBridge.exposeInMainWorld('voiceIme', {
   cancelVoice: () => ipcRenderer.invoke('voice:cancel'),
   hideVoiceWindow: () => ipcRenderer.invoke('voice:hide'),
   onVoiceBegin: (callback: (payload: { startedAt: number }) => void) => on('voice:begin', callback),
+  onVoiceMicPrewarm: (callback: () => void) => on('voice:mic-prewarm', callback),
   onVoiceEndRequest: (callback: () => void) => on('voice:end-request', callback),
   onVoiceCancel: (callback: () => void) => on('voice:cancelled', callback),
   onVoiceStatus: (callback: (payload: { message: string; tone?: 'info' | 'success' | 'error' }) => void) => on('voice:status', callback),

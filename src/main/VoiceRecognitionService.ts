@@ -4,13 +4,14 @@ import * as os from 'node:os'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 
 export type SenseVoiceLanguage = 'auto' | 'zh' | 'en' | 'ja' | 'ko' | 'yue'
-export type RecognitionEngine = 'sherpa' | 'funasr-onnx'
+export type RecognitionEngine = 'sherpa' | 'funasr-onnx' | 'qwen3-asr'
 
 export interface AppConfig {
   engine: RecognitionEngine
   modelPath: string
   sherpaModelPath: string
   funasrModelPath: string
+  qwenAsrModelPath: string
   workspacePath: string
   currentNotePath: string
   historyPath: string
@@ -72,9 +73,22 @@ function formatBytes(bytes: number): string {
   return `${value.toFixed(index === 0 ? 0 : 1)} ${units[index]}`
 }
 
+function findFirstFile(dir: string, predicate: (name: string) => boolean): string | undefined {
+  try {
+    const entries = fs.readdirSync(dir, { withFileTypes: true })
+    const file = entries.find((entry) => entry.isFile() && predicate(entry.name))
+    return file ? path.join(dir, file.name) : undefined
+  } catch {
+    return undefined
+  }
+}
+
 function findPythonExecutable(): string {
   if (process.env.VOICENOTE_PYTHON) return process.env.VOICENOTE_PYTHON
   const candidates = [
+    path.join(os.homedir(), 'miniconda3', 'envs', 'voicenote', 'bin', 'python'),
+    path.join(os.homedir(), 'anaconda3', 'envs', 'voicenote', 'bin', 'python'),
+    path.join(os.homedir(), 'opt', 'miniconda3', 'envs', 'voicenote', 'bin', 'python'),
     process.env.CONDA_PREFIX ? path.join(process.env.CONDA_PREFIX, 'bin', 'python') : '',
     path.resolve(process.cwd(), '.venv', 'bin', 'python'),
     path.resolve(__dirname, '..', '..', '.venv', 'bin', 'python')
@@ -150,7 +164,7 @@ function pcm16ToFloat32(samples: Int16Array): Float32Array {
 interface WorkerRequest {
   resolve: (text: string) => void
   reject: (error: Error) => void
-  audioPath: string
+  audioPath?: string
 }
 
 export class VoiceRecognitionService {
@@ -163,6 +177,11 @@ export class VoiceRecognitionService {
   private funasrRequests = new Map<string, WorkerRequest>()
   private funasrStdoutBuffer = ''
   private funasrStderrBuffer = ''
+  private qwenWorker: ChildProcessWithoutNullStreams | null = null
+  private qwenWorkerReady = false
+  private qwenRequests = new Map<string, WorkerRequest>()
+  private qwenStdoutBuffer = ''
+  private qwenStderrBuffer = ''
   private requestSeq = 0
   private runtimeLanguage: SenseVoiceLanguage = 'auto'
   private runtimeUseItN = true
@@ -176,12 +195,17 @@ export class VoiceRecognitionService {
         engine,
         message: engine === 'funasr-onnx'
           ? '未找到 FunASR ONNX 模型目录。请下载微调模型，或选择包含小模型 model_quant.onnx 的目录。'
-          : '未找到模型目录。请点击“下载模型”或选择 sherpa-onnx SenseVoice Small 模型目录。'
+          : engine === 'qwen3-asr'
+            ? '未找到 Qwen3-ASR 模型目录。请选择或下载 Qwen3-ASR-0.6B 本地目录。'
+            : '未找到模型目录。请点击“下载模型”或选择 sherpa-onnx SenseVoice Small 模型目录。'
       }
     }
 
     if (engine === 'funasr-onnx') {
       return this.checkFunasrModel(normalized)
+    }
+    if (engine === 'qwen3-asr') {
+      return this.checkQwenAsrModel(normalized)
     }
 
     const modelFile = path.join(normalized, 'model.int8.onnx')
@@ -259,10 +283,48 @@ export class VoiceRecognitionService {
     }
   }
 
+  private checkQwenAsrModel(modelPath: string): ModelCheckResult {
+    const configFile = path.join(modelPath, 'config.json')
+    const weightFile = findFirstFile(modelPath, (name) => (
+      name.endsWith('.safetensors') ||
+      name === 'pytorch_model.bin' ||
+      /^pytorch_model-\d+-of-\d+\.bin$/.test(name)
+    ))
+
+    if (!fileExists(configFile)) {
+      return {
+        ok: false,
+        modelPath,
+        engine: 'qwen3-asr',
+        message: 'Qwen3-ASR 目录缺少 config.json，请选择 Qwen/Qwen3-ASR-0.6B 的本地模型目录。'
+      }
+    }
+
+    if (!weightFile) {
+      return {
+        ok: false,
+        modelPath,
+        engine: 'qwen3-asr',
+        modelFile: configFile,
+        message: 'Qwen3-ASR 目录缺少模型权重（*.safetensors 或 pytorch_model.bin）。'
+      }
+    }
+
+    const stat = fs.statSync(weightFile)
+    return {
+      ok: true,
+      modelPath,
+      engine: 'qwen3-asr',
+      modelFile: configFile,
+      sizeText: formatBytes(stat.size),
+      message: `Qwen3-ASR 模型可用：${path.basename(modelPath)} · 权重 ${formatBytes(stat.size)}`
+    }
+  }
+
   async load(config: RecognizerRuntimeConfig): Promise<void> {
     const engine = config.engine || 'sherpa'
     const checked = this.checkModel(config.modelPath, engine, { funasrQuantize: config.funasrQuantize })
-    if (!checked.ok || !checked.modelFile || !checked.tokensFile) {
+    if (!checked.ok || !checked.modelFile || (engine !== 'qwen3-asr' && !checked.tokensFile)) {
       throw new Error(checked.message)
     }
 
@@ -271,14 +333,14 @@ export class VoiceRecognitionService {
     const key = JSON.stringify({
       engine,
       modelFile: checked.modelFile,
-      tokensFile: checked.tokensFile,
+      tokensFile: checked.tokensFile || '',
       language: config.language,
       itn: config.useInverseTextNormalization,
       quantize: actualFunasrQuantize,
       hotwords: config.hotwordsPath || ''
     })
 
-    if ((this.recognizer || this.funasrWorkerReady) && this.loadedKey === key) return
+    if ((this.recognizer || this.funasrWorkerReady || this.qwenWorkerReady) && this.loadedKey === key) return
     if (this.loadingPromise) return this.loadingPromise
     this.runtimeLanguage = config.language
     this.runtimeUseItN = config.useInverseTextNormalization
@@ -288,9 +350,15 @@ export class VoiceRecognitionService {
       return this.loadingPromise
     }
 
+    if (engine === 'qwen3-asr') {
+      this.loadingPromise = this.loadQwenAsr(config, key)
+      return this.loadingPromise
+    }
+
     this.loadingPromise = new Promise<void>((resolve, reject) => {
       try {
         this.unloadFunasrWorker()
+        this.unloadQwenWorker()
         // Native addon is intentionally required at runtime so Vite does not try to bundle it.
         // eslint-disable-next-line @typescript-eslint/no-var-requires
         const sherpa = require('sherpa-onnx-node')
@@ -332,6 +400,7 @@ export class VoiceRecognitionService {
     return new Promise<void>((resolve, reject) => {
       this.recognizer = null
       this.unloadFunasrWorker()
+      this.unloadQwenWorker()
       let startupSettled = false
       const script = findProjectFile('scripts', 'funasr_onnx_worker.py')
       if (!fileExists(script)) {
@@ -353,6 +422,7 @@ export class VoiceRecognitionService {
         env: {
           ...process.env,
           PYTHONUNBUFFERED: '1',
+          TOKENIZERS_PARALLELISM: process.env.TOKENIZERS_PARALLELISM || 'false',
           OMP_NUM_THREADS: process.env.OMP_NUM_THREADS || threadCount,
           MKL_NUM_THREADS: process.env.MKL_NUM_THREADS || threadCount,
           NUMEXPR_NUM_THREADS: process.env.NUMEXPR_NUM_THREADS || threadCount
@@ -406,7 +476,9 @@ export class VoiceRecognitionService {
         this.funasrWorkerReady = false
         this.loadedKey = ''
         for (const request of this.funasrRequests.values()) {
-          try { fs.unlinkSync(request.audioPath) } catch { /* noop */ }
+          if (request.audioPath) {
+            try { fs.unlinkSync(request.audioPath) } catch { /* noop */ }
+          }
           request.reject(new Error(`FunASR worker 已退出：code=${code} signal=${signal}`))
         }
         this.funasrRequests.clear()
@@ -418,6 +490,110 @@ export class VoiceRecognitionService {
         this.funasrWorkerReady = false
         this.loadedKey = ''
         rejectStartup(new Error(`无法启动 Python/FunASR worker：${error.message}\n可运行 npm run setup-funasr-runtime 安装 Python 依赖，或设置 VOICENOTE_PYTHON。`))
+      }
+
+      child.stdout.on('data', onStdout)
+      child.stderr.on('data', onStderr)
+      child.on('exit', onExit)
+      child.on('error', onError)
+    })
+  }
+
+  private loadQwenAsr(config: RecognizerRuntimeConfig, key: string): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      this.recognizer = null
+      this.unloadFunasrWorker()
+      this.unloadQwenWorker()
+      let startupSettled = false
+      const script = findProjectFile('scripts', 'qwen3_asr_worker.py')
+      if (!fileExists(script)) {
+        this.loadingPromise = null
+        reject(new Error(`Qwen3-ASR worker 不存在：${script}`))
+        return
+      }
+
+      const args = [
+        script,
+        '--model-dir', path.resolve(config.modelPath)
+      ]
+      const hotwordsFile = config.hotwordsPath || findProjectFile('scripts', 'qwen3_hotwords.txt')
+      if (hotwordsFile && fileExists(hotwordsFile)) args.push('--hotwords-file', path.resolve(hotwordsFile))
+
+      const python = findPythonExecutable()
+      const threadCount = String(Math.max(2, Math.min(4, os.cpus().length || 4)))
+      const child = spawn(python, args, {
+        cwd: process.cwd(),
+        env: {
+          ...process.env,
+          PYTHONUNBUFFERED: '1',
+          TOKENIZERS_PARALLELISM: process.env.TOKENIZERS_PARALLELISM || 'false',
+          OMP_NUM_THREADS: process.env.OMP_NUM_THREADS || threadCount,
+          MKL_NUM_THREADS: process.env.MKL_NUM_THREADS || threadCount,
+          NUMEXPR_NUM_THREADS: process.env.NUMEXPR_NUM_THREADS || threadCount
+        }
+      })
+      this.qwenWorker = child
+      this.qwenWorkerReady = false
+      this.qwenStdoutBuffer = ''
+      this.qwenStderrBuffer = ''
+
+      let startupTimer: NodeJS.Timeout | undefined
+      const cleanup = () => {
+        if (startupTimer) clearTimeout(startupTimer)
+        this.loadingPromise = null
+      }
+
+      const resolveStartup = () => {
+        if (startupSettled) return
+        startupSettled = true
+        cleanup()
+        resolve()
+      }
+
+      const rejectStartup = (error: Error) => {
+        if (startupSettled) return
+        startupSettled = true
+        cleanup()
+        reject(error)
+      }
+
+      startupTimer = setTimeout(() => {
+        const stderr = this.qwenStderrBuffer.trim()
+        this.unloadQwenWorker()
+        rejectStartup(new Error(`Qwen3-ASR 模型加载超时。${stderr || '可先运行 npm run setup-qwen-runtime 安装 Python 依赖。'}`))
+      }, 120000)
+
+      const onStdout = (buf: Buffer) => {
+        this.qwenStdoutBuffer += buf.toString('utf8')
+        const lines = this.qwenStdoutBuffer.split(/\r?\n/)
+        this.qwenStdoutBuffer = lines.pop() || ''
+        for (const line of lines) this.handleQwenLine(line, { resolve: resolveStartup, reject: rejectStartup, cleanup, key })
+      }
+
+      const onStderr = (buf: Buffer) => {
+        this.qwenStderrBuffer += buf.toString('utf8')
+      }
+
+      const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+        const stderr = this.qwenStderrBuffer.trim()
+        this.qwenWorker = null
+        this.qwenWorkerReady = false
+        this.loadedKey = ''
+        for (const request of this.qwenRequests.values()) {
+          if (request.audioPath) {
+            try { fs.unlinkSync(request.audioPath) } catch { /* noop */ }
+          }
+          request.reject(new Error(`Qwen3-ASR worker 已退出：code=${code} signal=${signal}`))
+        }
+        this.qwenRequests.clear()
+        rejectStartup(new Error(`Qwen3-ASR worker 启动失败：code=${code} signal=${signal}${stderr ? `\n${stderr}` : ''}\n可运行 npm run setup-qwen-runtime 安装 Python 依赖，或设置 VOICENOTE_PYTHON 指向 voicenote conda 环境。`))
+      }
+
+      const onError = (error: Error) => {
+        this.qwenWorker = null
+        this.qwenWorkerReady = false
+        this.loadedKey = ''
+        rejectStartup(new Error(`无法启动 Python/Qwen3-ASR worker：${error.message}\n可运行 npm run setup-qwen-runtime 安装 Python 依赖，或设置 VOICENOTE_PYTHON。`))
       }
 
       child.stdout.on('data', onStdout)
@@ -450,9 +626,42 @@ export class VoiceRecognitionService {
       const request = this.funasrRequests.get(payload.id)
       if (!request) return
       this.funasrRequests.delete(payload.id)
-      try { fs.unlinkSync(request.audioPath) } catch { /* noop */ }
+      if (request.audioPath) {
+        try { fs.unlinkSync(request.audioPath) } catch { /* noop */ }
+      }
       if (payload.ok) request.resolve(this.cleanupText(String(payload.text || '')))
       else request.reject(new Error(String(payload.error || 'FunASR ONNX 识别失败')))
+    }
+  }
+
+  private handleQwenLine(line: string, startup?: { resolve: () => void; reject: (error: Error) => void; cleanup: () => void; key: string }): void {
+    const trimmed = line.trim()
+    if (!trimmed) return
+    let payload: any
+    try {
+      payload = JSON.parse(trimmed)
+    } catch {
+      return
+    }
+
+    if (payload.event === 'ready' && startup && !this.qwenWorkerReady) {
+      this.qwenWorkerReady = true
+      this.loadedKey = startup.key
+      this.engine = 'qwen3-asr'
+      startup.cleanup()
+      startup.resolve()
+      return
+    }
+
+    if (payload.event === 'result' && payload.id) {
+      const request = this.qwenRequests.get(payload.id)
+      if (!request) return
+      this.qwenRequests.delete(payload.id)
+      if (request.audioPath) {
+        try { fs.unlinkSync(request.audioPath) } catch { /* noop */ }
+      }
+      if (payload.ok) request.resolve(this.cleanupText(String(payload.text || '')))
+      else request.reject(new Error(String(payload.error || 'Qwen3-ASR 识别失败')))
     }
   }
 
@@ -461,11 +670,13 @@ export class VoiceRecognitionService {
     this.loadedKey = ''
     this.loadingPromise = null
     this.unloadFunasrWorker()
+    this.unloadQwenWorker()
   }
 
   async recognize(samples: Float32Array, sampleRate = 16000): Promise<string> {
     if (!samples.length) return ''
     if (this.engine === 'funasr-onnx') return this.recognizeWithFunasr(samples, sampleRate)
+    if (this.engine === 'qwen3-asr') return this.recognizeWithQwen(samples, sampleRate)
     if (!this.recognizer) throw new Error('识别器未初始化')
 
     const stream = this.recognizer.createStream()
@@ -478,6 +689,7 @@ export class VoiceRecognitionService {
   async recognizePcm16(samples: Int16Array, sampleRate = 16000): Promise<string> {
     if (!samples.length) return ''
     if (this.engine === 'funasr-onnx') return this.recognizePcm16WithFunasr(samples, sampleRate)
+    if (this.engine === 'qwen3-asr') return this.recognizePcm16WithQwen(samples, sampleRate)
     return this.recognize(pcm16ToFloat32(samples), sampleRate)
   }
 
@@ -541,6 +753,65 @@ export class VoiceRecognitionService {
     })
   }
 
+  private recognizeWithQwen(samples: Float32Array, sampleRate = 16000): Promise<string> {
+    if (!this.qwenWorker || !this.qwenWorkerReady) throw new Error('Qwen3-ASR 识别器未初始化')
+    const id = `qwen_${Date.now()}_${this.requestSeq += 1}`
+    const dir = path.join(os.tmpdir(), 'voicenote-qwen3-asr')
+    fs.mkdirSync(dir, { recursive: true })
+    const audioPath = path.join(dir, `${id}.wav`)
+    writeWav16k(audioPath, samples, sampleRate)
+
+    return this.sendQwenRequest(id, { audioPath, sampleRate })
+  }
+
+  private recognizePcm16WithQwen(samples: Int16Array, sampleRate = 16000): Promise<string> {
+    if (!this.qwenWorker || !this.qwenWorkerReady) throw new Error('Qwen3-ASR 识别器未初始化')
+    const id = `qwen_${Date.now()}_${this.requestSeq += 1}`
+    const pcm16Base64 = Buffer.from(samples.buffer, samples.byteOffset, samples.byteLength).toString('base64')
+    return this.sendQwenRequest(id, { pcm16Base64, sampleRate })
+  }
+
+  private sendQwenRequest(id: string, payload: { audioPath?: string; pcm16Base64?: string; sampleRate: number }): Promise<string> {
+    return new Promise<string>((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        const request = this.qwenRequests.get(id)
+        if (!request) return
+        this.qwenRequests.delete(id)
+        if (payload.audioPath) {
+          try { fs.unlinkSync(payload.audioPath) } catch { /* noop */ }
+        }
+        reject(new Error('Qwen3-ASR 识别超时'))
+      }, 180000)
+
+      this.qwenRequests.set(id, {
+        audioPath: payload.audioPath,
+        resolve: (text) => {
+          clearTimeout(timeout)
+          resolve(text)
+        },
+        reject: (error) => {
+          clearTimeout(timeout)
+          reject(error)
+        }
+      })
+
+      try {
+        this.qwenWorker?.stdin.write(JSON.stringify({
+          id,
+          ...payload,
+          language: this.runtimeLanguage,
+          useItn: this.runtimeUseItN
+        }) + '\n')
+      } catch (error) {
+        this.qwenRequests.delete(id)
+        if (payload.audioPath) {
+          try { fs.unlinkSync(payload.audioPath) } catch { /* noop */ }
+        }
+        reject(error instanceof Error ? error : new Error(String(error)))
+      }
+    })
+  }
+
   private unloadFunasrWorker(): void {
     if (this.funasrWorker) {
       try { this.funasrWorker.kill() } catch { /* noop */ }
@@ -548,10 +819,27 @@ export class VoiceRecognitionService {
     this.funasrWorker = null
     this.funasrWorkerReady = false
     for (const request of this.funasrRequests.values()) {
-      try { fs.unlinkSync(request.audioPath) } catch { /* noop */ }
+      if (request.audioPath) {
+        try { fs.unlinkSync(request.audioPath) } catch { /* noop */ }
+      }
       request.reject(new Error('FunASR worker 已关闭'))
     }
     this.funasrRequests.clear()
+  }
+
+  private unloadQwenWorker(): void {
+    if (this.qwenWorker) {
+      try { this.qwenWorker.kill() } catch { /* noop */ }
+    }
+    this.qwenWorker = null
+    this.qwenWorkerReady = false
+    for (const request of this.qwenRequests.values()) {
+      if (request.audioPath) {
+        try { fs.unlinkSync(request.audioPath) } catch { /* noop */ }
+      }
+      request.reject(new Error('Qwen3-ASR worker 已关闭'))
+    }
+    this.qwenRequests.clear()
   }
 
   cleanupText(raw: string): string {
